@@ -20,7 +20,7 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 
-# 3. Signalsmith Stretch (interface target, fetches signalsmith-linear automatically)
+# 3. Signalsmith Stretch
 FetchContent_Declare(
     signalsmith_stretch
     GIT_REPOSITORY https://github.com/Signalsmith-Audio/signalsmith-stretch.git
@@ -58,6 +58,21 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(oboe rubberband signalsmith_stretch dr_libs flac)
 
+# Locate signalsmith-stretch.h reliably
+if(EXISTS "${signalsmith_stretch_SOURCE_DIR}/signalsmith-stretch.h")
+    set(SS_INCLUDE_DIR "${signalsmith_stretch_SOURCE_DIR}")
+else()
+    file(GLOB_RECURSE SS_HEADERS "${signalsmith_stretch_SOURCE_DIR}/signalsmith-stretch.h")
+    if(SS_HEADERS)
+        list(GET SS_HEADERS 0 SS_FIRST_HEADER)
+        get_filename_component(SS_INCLUDE_DIR "${SS_FIRST_HEADER}" DIRECTORY)
+    else()
+        set(SS_INCLUDE_DIR "${signalsmith_stretch_SOURCE_DIR}")
+    endif()
+endif()
+message(STATUS "[PitchMaster] signalsmith_stretch dir: ${signalsmith_stretch_SOURCE_DIR}")
+message(STATUS "[PitchMaster] SS_INCLUDE_DIR: ${SS_INCLUDE_DIR}")
+
 # Build Rubber Band single compilation unit
 add_library(rubberband_static STATIC
     ${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp
@@ -75,17 +90,39 @@ add_library(pitchmaster SHARED
 
 target_include_directories(pitchmaster PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${signalsmith_stretch_SOURCE_DIR}
+    ${SS_INCLUDE_DIR}
     ${dr_libs_SOURCE_DIR}
     ${rubberband_SOURCE_DIR}
 )
+
+if(EXISTS "${signalsmith_stretch_SOURCE_DIR}/include")
+    target_include_directories(pitchmaster PRIVATE "${signalsmith_stretch_SOURCE_DIR}/include")
+endif()
 
 target_compile_options(pitchmaster PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 target_link_libraries(pitchmaster PRIVATE
     oboe
     rubberband_static
-    signalsmith-stretch
     FLAC
     log
     m
 )
+
+# Link signalsmith-stretch target if defined (brings transitive deps like signalsmith-linear)
+set(SS_LINKED_TARGET "NONE")
+foreach(_ss_target
+    signalsmith-stretch::signalsmith-stretch
+    signalsmith::stretch
+    signalsmith-stretch
+    signalsmith_stretch
+    SignalsmithStretch
+)
+    if(TARGET ${_ss_target})
+        target_link_libraries(pitchmaster PRIVATE ${_ss_target})
+        set(SS_LINKED_TARGET "${_ss_target}")
+        break()
+    endif()
+endforeach()
+message(STATUS "[PitchMaster] SS_LINKED_TARGET: ${SS_LINKED_TARGET}")
