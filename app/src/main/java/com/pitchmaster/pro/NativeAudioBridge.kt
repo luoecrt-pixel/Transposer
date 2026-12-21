@@ -1,0 +1,60 @@
+package com.pitchmaster.pro
+
+object NativeAudioBridge {
+    init {
+        System.loadLibrary("pitchmaster")
+    }
+
+    external fun nativeInit()
+    external fun nativeRelease()
+
+    external fun nativeLoadFile(
+        path: String,
+        extLower: String,
+        overrideCodec: String,
+        overrideLossy: Boolean
+    ): String
+
+    external fun nativeGetTrackMeta(): LongArray
+    external fun nativeGetCodecName(): String
+    external fun nativeGetWaveform(bins: Int): FloatArray
+    external fun nativeSetPlaying(play: Boolean)
+    external fun nativeIsPlaying(): Boolean
+    external fun nativeSeek(frame: Long)
+    external fun nativeGetPosition(): Long
+    external fun nativeSetLoop(enabled: Boolean, startFrame: Long, endFrame: Long)
+
+    external fun nativeUpdateParams(
+        engine: Int,
+        pitch: Float,
+        tempo: Float,
+        preserveFormants: Boolean,
+        formantShift: Float,
+        transients: Int,
+        phase: Int,
+        window: Int,
+        channelsMode: Int,
+        detector: Int,
+        ssMode: Int,
+        revMix: Float,
+        revRoom: Float,
+        revDamp: Float,
+        gainDb: Float,
+        limiterEnabled: Boolean,
+        ceilingDb: Float,
+        bypass: Boolean
+    )
+
+    external fun nativeExport(
+        outputPath: String,
+        container: Int,
+        targetSr: Int,
+        dither: Int,
+        normalize: Boolean,
+        ceilingDb: Float,
+        flacComp: Int
+    ): String
+
+    external fun nativeGetExportProgress(): Float
+    external fun nativeCancelExport()
+}
