@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -32,12 +33,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlin.math.abs
+import kotlin.math.cbrt
+import kotlin.math.sign
 
 private val BgDark = Color(0xFF0B1020)
 private val CardDark = Color(0xFF151C32)
 private val Accent = Color(0xFF38BDF8)
 private val AccentGreen = Color(0xFF34D399)
 private val AccentWarn = Color(0xFFFBBF24)
+private val AccentRed = Color(0xFFEF4444)
 private val TextMuted = Color(0xFF94A3B8)
 
 class MainActivity : ComponentActivity() {
@@ -68,7 +73,9 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     val snackbarHost = remember { SnackbarHostState() }
     var showExportSheet by remember { mutableStateOf(false) }
     var showExpert by remember { mutableStateOf(false) }
-    var editField by remember { mutableStateOf<String?>(null) } // "pitch" or "tempo"
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var editField by remember { mutableStateOf<String?>(null) } // "pitch", "tempo", "freq"
+    var isMacroMode by remember { mutableStateOf(true) }
 
     LaunchedEffect(ui.statusMessage) {
         ui.statusMessage?.let {
@@ -80,10 +87,23 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let { vm.loadUri(it) }
     }
+
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(ui.exportSettings.format.mime)
     ) { uri ->
         uri?.let { vm.startExport(it) }
+    }
+
+    val liveSaveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("audio/wav")
+    ) { uri ->
+        if (uri != null) vm.saveLiveRecordToUri(uri) else vm.dismissPendingLiveSave()
+    }
+
+    LaunchedEffect(ui.pendingLiveSaveFileName) {
+        ui.pendingLiveSaveFileName?.let { name ->
+            liveSaveLauncher.launch(name)
+        }
     }
 
     Scaffold(
@@ -95,10 +115,13 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 title = {
                     Column {
                         Text("PitchMaster Pro", fontWeight = FontWeight.Bold, fontSize = 19.sp)
-                        Text("32-bit float DSP • оффлайн", fontSize = 11.sp, color = Accent)
+                        Text("32-bit float • оффлайн", fontSize = 11.sp, color = Accent)
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showSavePresetDialog = true }) {
+                        Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Запомнить пресет", tint = TextMuted)
+                    }
                     IconButton(onClick = { openLauncher.launch(arrayOf("audio/*")) }) {
                         Icon(Icons.Rounded.FolderOpen, contentDescription = "Открыть", tint = Accent)
                     }
@@ -126,11 +149,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
         ) {
             if (ui.isLoading) {
                 CardBox {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center
-                    ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.width(12.dp))
                         Text("Загрузка и декодирование в 32-bit float...")
@@ -138,10 +157,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 }
             } else if (!ui.track.isLoaded) {
                 CardBox {
-                    Column(
-                        Modifier.fillMaxWidth().padding(vertical = 20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(Icons.Rounded.GraphicEq, null, tint = Accent, modifier = Modifier.size(48.dp))
                         Spacer(Modifier.height(8.dp))
                         Text("Откройте аудиофайл", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
@@ -155,16 +171,13 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     }
                 }
             } else {
-                // Track info + Waveform + Transport
+                // Track info + Waveform + Transport + Live Record
                 CardBox {
                     Text(ui.track.fileName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(ui.track.summaryBadge(), color = Accent, fontSize = 12.sp)
                     Spacer(Modifier.height(10.dp))
 
-                    val posFrac = if (ui.track.totalFrames > 0) {
-                        ui.positionFrame.toFloat() / ui.track.totalFrames
-                    } else 0f
-
+                    val posFrac = if (ui.track.totalFrames > 0) ui.positionFrame.toFloat() / ui.track.totalFrames else 0f
                     WaveformBar(
                         peaks = ui.waveform,
                         progress = posFrac,
@@ -179,232 +192,136 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                         Text(formatTime(ui.track.durationSec), fontSize = 11.sp, color = TextMuted)
                     }
 
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SmallChip("A", false) { vm.setLoopA() }
-                            SmallChip("B", false) { vm.setLoopB() }
-                            SmallChip("Петля", ui.loopEnabled) { vm.toggleLoop() }
-                        }
-                        FilledIconButton(
-                            onClick = { vm.togglePlay() },
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null)
-                        }
-                        SmallChip(
-                            label = if (ui.dsp.bypass) "Оригинал" else "A/B",
-                            selected = ui.dsp.bypass
-                        ) {
-                            vm.updateDsp { it.copy(bypass = !it.bypass) }
-                        }
-                    }
-                }
-            }
-
-            // Presets
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PresetChip("Сброс") { vm.applyPreset("reset") }
-                PresetChip("−1 ст") { vm.applyPreset("minus1") }
-                PresetChip("432 Hz") { vm.applyPreset("432hz") }
-                PresetChip("Slowed + Reverb") { vm.applyPreset("slowed") }
-                PresetChip("Nightcore") { vm.applyPreset("nightcore") }
-                PresetChip("Вокал") { vm.applyPreset("vocal") }
-            }
-
-            // Pitch & Tempo Card
-            CardBox {
-                // Pitch
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Тональность (полутоны)", fontWeight = FontWeight.Medium)
-                    Text(
-                        String.format("%+.2f ст", ui.dsp.pitchSemitones),
-                        color = Accent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(BgDark)
-                            .clickable { editField = "pitch" }
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-                Slider(
-                    value = ui.dsp.pitchSemitones,
-                    onValueChange = { vm.setPitch(it) },
-                    valueRange = -24f..24f
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SmallChip("−1") { vm.setPitch(ui.dsp.pitchSemitones - 1f) }
-                    SmallChip("−0.1") { vm.setPitch(ui.dsp.pitchSemitones - 0.1f) }
-                    SmallChip("0") { vm.setPitch(0f) }
-                    SmallChip("+0.1") { vm.setPitch(ui.dsp.pitchSemitones + 0.1f) }
-                    SmallChip("+1") { vm.setPitch(ui.dsp.pitchSemitones + 1f) }
-                }
-
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Rounded.Link,
-                            null,
-                            tint = if (ui.dsp.linkPitchTempo) Accent else TextMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Привязать тональность к темпу", fontSize = 13.sp)
-                    }
-                    Switch(checked = ui.dsp.linkPitchTempo, onCheckedChange = { vm.toggleLink(it) })
-                }
-
-                Spacer(Modifier.height(8.dp))
-                // Tempo
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Темп", fontWeight = FontWeight.Medium)
-                    Text(
-                        String.format("%.1f%%", ui.dsp.tempoPercent),
-                        color = Accent,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(BgDark)
-                            .clickable { editField = "tempo" }
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                }
-                Slider(
-                    value = ui.dsp.tempoPercent,
-                    onValueChange = { vm.setTempo(it) },
-                    valueRange = 25f..300f
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SmallChip("−5%") { vm.setTempo(ui.dsp.tempoPercent - 5f) }
-                    SmallChip("−1%") { vm.setTempo(ui.dsp.tempoPercent - 1f) }
-                    SmallChip("100%") { vm.setTempo(100f) }
-                    SmallChip("+1%") { vm.setTempo(ui.dsp.tempoPercent + 1f) }
-                    SmallChip("+5%") { vm.setTempo(ui.dsp.tempoPercent + 5f) }
-                }
-            }
-
-            // Engine & Formants Card
-            CardBox {
-                Text("DSP-движок", fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AudioEngineType.entries.forEach { eng ->
-                        FilterChip(
-                            selected = ui.dsp.engine == eng,
-                            onClick = {
-                                if (eng == AudioEngineType.TAPE_SINC) {
-                                    vm.toggleLink(true)
-                                }
-                                vm.updateDsp { it.copy(engine = eng) }
-                            },
-                            label = { Text(eng.label, fontSize = 12.sp) }
-                        )
-                    }
-                }
-                Text(ui.dsp.engine.desc, color = TextMuted, fontSize = 11.sp)
-                if (ui.dsp.engine != AudioEngineType.TAPE_SINC) {
                     Spacer(Modifier.height(8.dp))
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Сохранять форманты (голос)", fontSize = 13.sp)
-                        Switch(
-                            checked = ui.dsp.preserveFormants,
-                            onCheckedChange = { v -> vm.updateDsp { it.copy(preserveFormants = v) } }
-                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SmallChip("A") { vm.setLoopA() }
+                            SmallChip("B") { vm.setLoopB() }
+                            SmallChip("Петля", ui.loopEnabled) { vm.toggleLoop() }
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FilledIconButton(
+                                onClick = { vm.togglePlay() },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(if (ui.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null)
+                            }
+
+                            FilledIconButton(
+                                onClick = { vm.toggleLiveRecord() },
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = if (ui.isLiveRecording) AccentRed else BgDark,
+                                    contentColor = if (ui.isLiveRecording) Color.White else AccentRed
+                                ),
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Icon(
+                                    if (ui.isLiveRecording) Icons.Rounded.Stop else Icons.Rounded.FiberManualRecord,
+                                    contentDescription = "Запись",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        SmallChip(
+                            label = if (ui.dsp.bypass) "Оригинал" else "A/B",
+                            selected = ui.dsp.bypass
+                        ) { vm.updateDsp { it.copy(bypass = !it.bypass) } }
                     }
-                    if (ui.dsp.preserveFormants) {
-                        LabeledSlider(
-                            "Сдвиг формант",
-                            ui.dsp.formantSemitones,
-                            -12f..12f,
-                            String.format("%+.1f ст", ui.dsp.formantSemitones)
-                        ) { v -> vm.updateDsp { it.copy(formantSemitones = v) } }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    TextButton(onClick = { showExpert = !showExpert }, contentPadding = PaddingValues(0.dp)) {
-                        Icon(if (showExpert) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
-                        Text("Экспертные настройки алгоритма")
-                    }
-                    if (showExpert) {
-                        if (ui.dsp.engine == AudioEngineType.SIGNALSMITH) {
-                            OptionRow("Перекрытие", listOf("Default (4×)", "High (8×)", "Fast"), ui.dsp.signalsmithMode) { v ->
-                                vm.updateDsp { it.copy(signalsmithMode = v) }
+
+                    if (ui.isLiveRecording) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AccentRed.copy(alpha = 0.16f))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(8.dp).clip(CircleShape).background(AccentRed))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Идёт запись в WAV 32-bit float", fontSize = 12.sp, color = Color.White)
                             }
-                        } else {
-                            if (ui.dsp.engine == AudioEngineType.RUBBERBAND_R3) {
-                                Text("В режиме R3 атаки/фаза/детектор управляются автоматически.", fontSize = 11.sp, color = TextMuted)
-                            }
-                            OptionRow("Окно", listOf("Standard", "Short", "Long"), ui.dsp.window) { v ->
-                                vm.updateDsp { it.copy(window = v) }
-                            }
-                            OptionRow("Стерео", listOf("Together", "Apart"), ui.dsp.channelsMode) { v ->
-                                vm.updateDsp { it.copy(channelsMode = v) }
-                            }
-                            if (ui.dsp.engine == AudioEngineType.RUBBERBAND_R2) {
-                                OptionRow("Атаки", listOf("Crisp", "Mixed", "Smooth"), ui.dsp.transients) { v ->
-                                    vm.updateDsp { it.copy(transients = v) }
-                                }
-                                OptionRow("Фаза", listOf("Laminar", "Independent"), ui.dsp.phase) { v ->
-                                    vm.updateDsp { it.copy(phase = v) }
-                                }
-                                OptionRow("Детектор", listOf("Compound", "Percussive", "Soft"), ui.dsp.detector) { v ->
-                                    vm.updateDsp { it.copy(detector = v) }
-                                }
-                            }
+                            Text(formatTime(ui.liveRecordSeconds), fontSize = 12.sp, fontWeight = FontWeight.Bold, color = AccentRed)
                         }
                     }
                 }
             }
 
-            // Effects & Limiter Card
-            CardBox {
-                Text("Эффекты и выход", fontWeight = FontWeight.SemiBold)
-                LabeledSlider("Реверберация (Mix)", ui.dsp.reverbMix, 0f..1f, "${(ui.dsp.reverbMix * 100).toInt()}%") { v ->
-                    vm.updateDsp { it.copy(reverbMix = v) }
-                }
-                if (ui.dsp.reverbMix > 0.01f) {
-                    LabeledSlider("Размер комнаты", ui.dsp.reverbRoom, 0.1f..0.98f, "${(ui.dsp.reverbRoom * 100).toInt()}%") { v ->
-                        vm.updateDsp { it.copy(reverbRoom = v) }
-                    }
-                    LabeledSlider("Затухание ВЧ", ui.dsp.reverbDamp, 0f..1f, "${(ui.dsp.reverbDamp * 100).toInt()}%") { v ->
-                        vm.updateDsp { it.copy(reverbDamp = v) }
-                    }
-                }
-                LabeledSlider("Громкость (Gain)", ui.dsp.gainDb, -12f..6f, String.format("%+.1f dB", ui.dsp.gainDb)) { v ->
-                    vm.updateDsp { it.copy(gainDb = v) }
-                }
+            // Mode Switcher: Макро / Точно
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardDark)
+                    .padding(4.dp)
+            ) {
+                ModeTab("Макро", isMacroMode, Modifier.weight(1f)) { isMacroMode = true }
+                ModeTab("Точно", !isMacroMode, Modifier.weight(1f)) { isMacroMode = false }
+            }
+
+            // Built-in presets
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PresetChip("Сброс") { vm.applyPreset("reset") }
+                PresetChip("Призрак (−12 ф)") { vm.applyPreset("ghost") }
+                PresetChip("Глубокий фон") { vm.applyPreset("deep_blur") }
+                PresetChip("Сдвиг +1,8 Гц") { vm.applyPreset("detune_hz") }
+                PresetChip("Slowed + Reverb") { vm.applyPreset("slowed") }
+                PresetChip("432 Hz") { vm.applyPreset("432hz") }
+            }
+
+            // User-saved presets
+            if (ui.userPresets.isNotEmpty()) {
                 Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Пик-лимитер (защита от клиппинга)", fontSize = 13.sp)
-                    Switch(
-                        checked = ui.dsp.limiterEnabled,
-                        onCheckedChange = { v -> vm.updateDsp { it.copy(limiterEnabled = v) } }
-                    )
+                    Text("Мои:", fontSize = 12.sp, color = TextMuted)
+                    ui.userPresets.forEach { preset ->
+                        InputChip(
+                            selected = false,
+                            onClick = { vm.applyUserPreset(preset) },
+                            label = { Text(preset.name, fontSize = 12.sp) },
+                            trailingIcon = {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Удалить",
+                                    modifier = Modifier
+                                        .size(14.dp)
+                                        .clickable { vm.deleteUserPreset(preset.name) }
+                                )
+                            }
+                        )
+                    }
                 }
+            }
+
+            if (isMacroMode) {
+                MacroScreenContent(
+                    dsp = ui.dsp,
+                    vm = vm,
+                    onEditPitch = { editField = "pitch" },
+                    onEditFreq = { editField = "freq" }
+                )
+            } else {
+                ProScreenContent(
+                    dsp = ui.dsp,
+                    vm = vm,
+                    showExpert = showExpert,
+                    onToggleExpert = { showExpert = !showExpert },
+                    onEditPitch = { editField = "pitch" },
+                    onEditTempo = { editField = "tempo" },
+                    onEditFreq = { editField = "freq" }
+                )
             }
 
             if (ui.isExporting) {
@@ -412,11 +329,10 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     Text("Экспорт... ${(ui.exportProgress * 100).toInt()}%", fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(6.dp))
                     LinearProgressIndicator(progress = { ui.exportProgress }, modifier = Modifier.fillMaxWidth())
-                    TextButton(onClick = { vm.cancelExport() }) {
-                        Text("Отменить", color = AccentWarn)
-                    }
+                    TextButton(onClick = { vm.cancelExport() }) { Text("Отменить", color = AccentWarn) }
                 }
             }
+
             Spacer(Modifier.height(24.dp))
         }
     }
@@ -425,13 +341,24 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     editField?.let { field ->
         var text by remember {
             mutableStateOf(
-                if (field == "pitch") String.format("%.2f", ui.dsp.pitchSemitones)
-                else String.format("%.1f", ui.dsp.tempoPercent)
+                when (field) {
+                    "pitch" -> String.format("%.2f", ui.dsp.pitchSemitones)
+                    "tempo" -> String.format("%.1f", ui.dsp.tempoPercent)
+                    else -> formatHzValue(ui.dsp.freqShiftHz, withUnit = false)
+                }
             )
         }
         AlertDialog(
             onDismissRequest = { editField = null },
-            title = { Text(if (field == "pitch") "Тональность (−24..+24)" else "Темп (25..300%)") },
+            title = {
+                Text(
+                    when (field) {
+                        "pitch" -> "Тональность (−24..+24 ст)"
+                        "tempo" -> "Темп (25..300%)"
+                        else -> "Сдвиг частот (−60..+60 Гц)"
+                    }
+                )
+            },
             text = {
                 OutlinedTextField(
                     value = text,
@@ -444,18 +371,43 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 TextButton(onClick = {
                     val v = text.replace(',', '.').toFloatOrNull()
                     if (v != null) {
-                        if (field == "pitch") vm.setPitch(v) else vm.setTempo(v)
+                        when (field) {
+                            "pitch" -> vm.setPitch(v)
+                            "tempo" -> vm.setTempo(v)
+                            else -> vm.updateDsp { it.copy(freqShiftHz = v.coerceIn(-60f, 60f)) }
+                        }
                     }
                     editField = null
-                }) {
-                    Text("OK")
-                }
+                }) { Text("OK") }
             },
-            dismissButton = {
-                TextButton(onClick = { editField = null }) {
-                    Text("Отмена")
-                }
-            }
+            dismissButton = { TextButton(onClick = { editField = null }) { Text("Отмена") } }
+        )
+    }
+
+    // Save User Preset Dialog
+    if (showSavePresetDialog) {
+        var presetName by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSavePresetDialog = false },
+            title = { Text("Сохранить текущие настройки") },
+            text = {
+                OutlinedTextField(
+                    value = presetName,
+                    onValueChange = { presetName = it },
+                    singleLine = true,
+                    placeholder = { Text("Например: Ночь −12") }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = presetName.isNotBlank(),
+                    onClick = {
+                        vm.saveCurrentAsPreset(presetName)
+                        showSavePresetDialog = false
+                    }
+                ) { Text("Сохранить") }
+            },
+            dismissButton = { TextButton(onClick = { showSavePresetDialog = false }) { Text("Отмена") } }
         )
     }
 
@@ -474,6 +426,334 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     }
 }
 
+@Composable
+private fun MacroScreenContent(
+    dsp: DspState,
+    vm: MainViewModel,
+    onEditPitch: () -> Unit,
+    onEditFreq: () -> Unit
+) {
+    CardBox {
+        MacroSlider(
+            title = "Тональность",
+            desc = "Сдвигает высоту всех нот в полутонах. С привязкой меняет и скорость, как на плёнке (без искажений).",
+            valueText = String.format("%+.2f ст", dsp.pitchSemitones),
+            onValueClick = onEditPitch,
+            value = dsp.pitchSemitones,
+            range = -24f..24f,
+            onChange = { vm.setPitch(it) },
+            onReset = { vm.setPitch(0f) }
+        )
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Менять вместе со скоростью", fontSize = 12.sp, color = TextMuted)
+            Switch(checked = dsp.linkPitchTempo, onCheckedChange = { vm.toggleLink(it) })
+        }
+
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
+
+        val formantVal = if (dsp.preserveFormants) dsp.formantSemitones else 0f
+        MacroSlider(
+            title = "Глубина тембра",
+            desc = "Сдвигает форманты, не меняя высоту нот. Вниз — звук массивнее и глубже, вверх — тоньше.",
+            valueText = String.format("%+.1f ст", formantVal),
+            value = formantVal,
+            range = -12f..12f,
+            onChange = { vm.setMacroFormant(it) },
+            onReset = { vm.setMacroFormant(0f) }
+        )
+
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
+
+        MacroSlider(
+            title = "Размытие",
+            desc = "Смягчает резкие атаки, слегка приглушает верха и добавляет длинный стерео-хвост (реверберация).",
+            valueText = "${(dsp.smear * 100).toInt()}%",
+            value = dsp.smear,
+            range = 0f..1f,
+            onChange = { v -> vm.updateDsp { it.copy(smear = v) } },
+            onReset = { vm.updateDsp { it.copy(smear = 0f) } }
+        )
+
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
+
+        val freqSliderPos = hzToSlider(dsp.freqShiftHz)
+        MacroSlider(
+            title = "Сдвиг частот",
+            desc = "Прибавляет или вычитает одинаковое число герц ко всем частотам. На ±0,5–3 Гц даёт лёгкое движение, выше — меняет гармонию.",
+            valueText = formatHzValue(dsp.freqShiftHz, withUnit = true),
+            onValueClick = onEditFreq,
+            value = freqSliderPos,
+            range = -1f..1f,
+            onChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
+            onReset = { vm.updateDsp { it.copy(freqShiftHz = 0f) } }
+        )
+
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
+
+        MacroSlider(
+            title = "Авто-дрейф",
+            desc = "Плавное неповторяющееся отклонение тона (до ±0,25 ст) и стереобаланса во времени.",
+            valueText = "${(dsp.drift * 100).toInt()}%",
+            value = dsp.drift,
+            range = 0f..1f,
+            onChange = { v -> vm.updateDsp { it.copy(drift = v) } },
+            onReset = { vm.updateDsp { it.copy(drift = 0f) } }
+        )
+    }
+
+    CardBox {
+        LabeledSlider("Громкость", dsp.gainDb, -12f..6f, String.format("%+.1f dB", dsp.gainDb)) { v ->
+            vm.updateDsp { it.copy(gainDb = v) }
+        }
+        Text(
+            "Нажмите красную кнопку в плеере, чтобы записать живые переходы в WAV 32-bit float без потерь.",
+            fontSize = 11.sp,
+            color = TextMuted
+        )
+    }
+}
+
+@Composable
+private fun ProScreenContent(
+    dsp: DspState,
+    vm: MainViewModel,
+    showExpert: Boolean,
+    onToggleExpert: () -> Unit,
+    onEditPitch: () -> Unit,
+    onEditTempo: () -> Unit,
+    onEditFreq: () -> Unit
+) {
+    // Pitch & Tempo Card
+    CardBox {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Тональность (полутоны)", fontWeight = FontWeight.Medium)
+            ValuePill(String.format("%+.2f ст", dsp.pitchSemitones), onEditPitch)
+        }
+        Slider(
+            value = dsp.pitchSemitones,
+            onValueChange = { vm.setPitch(it) },
+            valueRange = -24f..24f
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            SmallChip("−1") { vm.setPitch(dsp.pitchSemitones - 1f) }
+            SmallChip("−0.1") { vm.setPitch(dsp.pitchSemitones - 0.1f) }
+            SmallChip("0") { vm.setPitch(0f) }
+            SmallChip("+0.1") { vm.setPitch(dsp.pitchSemitones + 0.1f) }
+            SmallChip("+1") { vm.setPitch(dsp.pitchSemitones + 1f) }
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Link, null, tint = if (dsp.linkPitchTempo) Accent else TextMuted, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Привязать тональность к темпу", fontSize = 13.sp)
+            }
+            Switch(checked = dsp.linkPitchTempo, onCheckedChange = { vm.toggleLink(it) })
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Темп", fontWeight = FontWeight.Medium)
+            ValuePill(String.format("%.1f%%", dsp.tempoPercent), onEditTempo)
+        }
+        Slider(
+            value = dsp.tempoPercent,
+            onValueChange = { vm.setTempo(it) },
+            valueRange = 25f..300f
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            SmallChip("−5%") { vm.setTempo(dsp.tempoPercent - 5f) }
+            SmallChip("−1%") { vm.setTempo(dsp.tempoPercent - 1f) }
+            SmallChip("100%") { vm.setTempo(100f) }
+            SmallChip("+1%") { vm.setTempo(dsp.tempoPercent + 1f) }
+            SmallChip("+5%") { vm.setTempo(dsp.tempoPercent + 5f) }
+        }
+    }
+
+    // Engine & Formants
+    CardBox {
+        Text("DSP-движок", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AudioEngineType.entries.forEach { eng ->
+                FilterChip(
+                    selected = dsp.engine == eng,
+                    onClick = {
+                        if (eng == AudioEngineType.TAPE_SINC) {
+                            vm.toggleLink(true)
+                        }
+                        vm.updateDsp { it.copy(engine = eng) }
+                    },
+                    label = { Text(eng.label, fontSize = 12.sp) }
+                )
+            }
+        }
+        Text(dsp.engine.desc, color = TextMuted, fontSize = 11.sp)
+
+        if (dsp.engine != AudioEngineType.TAPE_SINC) {
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Сохранять / сдвигать форманты", fontSize = 13.sp)
+                Switch(checked = dsp.preserveFormants, onCheckedChange = { v ->
+                    vm.updateDsp { it.copy(preserveFormants = v) }
+                })
+            }
+            if (dsp.preserveFormants) {
+                LabeledSlider("Сдвиг формант", dsp.formantSemitones, -12f..12f, String.format("%+.1f ст", dsp.formantSemitones)) { v ->
+                    vm.updateDsp { it.copy(formantSemitones = v) }
+                }
+            }
+
+            Spacer(Modifier.height(4.dp))
+            TextButton(onClick = onToggleExpert, contentPadding = PaddingValues(0.dp)) {
+                Icon(if (showExpert) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, null)
+                Text("Экспертные настройки алгоритма")
+            }
+            if (showExpert) {
+                if (dsp.engine == AudioEngineType.SIGNALSMITH) {
+                    OptionRow("Перекрытие", listOf("Default (4×)", "High (8×)", "Fast"), dsp.signalsmithMode) { v ->
+                        vm.updateDsp { it.copy(signalsmithMode = v) }
+                    }
+                } else {
+                    if (dsp.engine == AudioEngineType.RUBBERBAND_R3) {
+                        Text("В режиме R3 атаки/фаза/детектор управляются автоматически.", fontSize = 11.sp, color = TextMuted)
+                    }
+                    OptionRow("Окно", listOf("Standard", "Short", "Long"), dsp.window) { v ->
+                        vm.updateDsp { it.copy(window = v) }
+                    }
+                    OptionRow("Стерео", listOf("Together", "Apart"), dsp.channelsMode) { v ->
+                        vm.updateDsp { it.copy(channelsMode = v) }
+                    }
+                    if (dsp.engine == AudioEngineType.RUBBERBAND_R2) {
+                        OptionRow("Атаки", listOf("Crisp", "Mixed", "Smooth"), dsp.transients) { v ->
+                            vm.updateDsp { it.copy(transients = v) }
+                        }
+                        OptionRow("Фаза", listOf("Laminar", "Independent"), dsp.phase) { v ->
+                            vm.updateDsp { it.copy(phase = v) }
+                        }
+                        OptionRow("Детектор", listOf("Compound", "Percussive", "Soft"), dsp.detector) { v ->
+                            vm.updateDsp { it.copy(detector = v) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Effects & Output
+    CardBox {
+        Text("Эффекты и выход", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        LabeledSlider("Размытие (диффузия + ВЧ + хвост)", dsp.smear, 0f..1f, "${(dsp.smear * 100).toInt()}%") { v ->
+            vm.updateDsp { it.copy(smear = v) }
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Сдвиг частот (Гц)", fontSize = 13.sp)
+            ValuePill(formatHzValue(dsp.freqShiftHz, withUnit = true), onEditFreq)
+        }
+        Slider(
+            value = hzToSlider(dsp.freqShiftHz),
+            onValueChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
+            valueRange = -1f..1f
+        )
+        LabeledSlider("Авто-дрейф", dsp.drift, 0f..1f, "${(dsp.drift * 100).toInt()}%") { v ->
+            vm.updateDsp { it.copy(drift = v) }
+        }
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        LabeledSlider("Стерео-реверберация (Mix)", dsp.reverbMix, 0f..1f, "${(dsp.reverbMix * 100).toInt()}%") { v ->
+            vm.updateDsp { it.copy(reverbMix = v) }
+        }
+        if (dsp.reverbMix > 0.01f) {
+            LabeledSlider("Размер комнаты", dsp.reverbRoom, 0.1f..0.98f, "${(dsp.reverbRoom * 100).toInt()}%") { v ->
+                vm.updateDsp { it.copy(reverbRoom = v) }
+            }
+            LabeledSlider("Затухание ВЧ", dsp.reverbDamp, 0f..1f, "${(dsp.reverbDamp * 100).toInt()}%") { v ->
+                vm.updateDsp { it.copy(reverbDamp = v) }
+            }
+        }
+        LabeledSlider("Громкость (Gain)", dsp.gainDb, -12f..6f, String.format("%+.1f dB", dsp.gainDb)) { v ->
+            vm.updateDsp { it.copy(gainDb = v) }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Пик-лимитер (защита от клиппинга)", fontSize = 13.sp)
+            Switch(checked = dsp.limiterEnabled, onCheckedChange = { v ->
+                vm.updateDsp { it.copy(limiterEnabled = v) }
+            })
+        }
+    }
+}
+
+@Composable
+private fun MacroSlider(
+    title: String,
+    desc: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+    onReset: () -> Unit,
+    onValueClick: (() -> Unit)? = null
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ValuePill(valueText, onValueClick ?: onReset)
+            if (abs(value) > 0.005f) {
+                Text(
+                    "↺",
+                    color = TextMuted,
+                    fontSize = 15.sp,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { onReset() }
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+        }
+    }
+    Text(desc, fontSize = 11.sp, color = TextMuted, lineHeight = 15.sp)
+    Slider(value = value, onValueChange = onChange, valueRange = range)
+}
+
+@Composable
+private fun ModeTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (selected) Accent else Color.Transparent)
+            .clickable { onClick() }
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) BgDark else TextMuted
+        )
+    }
+}
+
+@Composable
+private fun ValuePill(text: String, onClick: () -> Unit) {
+    Text(
+        text,
+        color = Accent,
+        fontWeight = FontWeight.Bold,
+        fontSize = 12.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(BgDark)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ExportBottomSheet(
@@ -484,6 +764,7 @@ private fun ExportBottomSheet(
     onConfirm: () -> Unit
 ) {
     val notices = remember(track, settings) { QualityAnalyzer.analyze(track, settings) }
+
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CardDark) {
         Column(
             Modifier
@@ -494,6 +775,7 @@ private fun ExportBottomSheet(
         ) {
             Text("Экспорт аудио", fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text("Исходник: ${track.summaryBadge()}", color = TextMuted, fontSize = 12.sp)
+
             Text("Формат и разрядность", fontWeight = FontWeight.Medium, fontSize = 13.sp)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ExportFormat.entries.forEach { fmt ->
@@ -506,6 +788,7 @@ private fun ExportBottomSheet(
                     )
                 }
             }
+
             if (settings.format.isLossy) {
                 OptionRow(
                     "Битрейт",
@@ -516,6 +799,7 @@ private fun ExportBottomSheet(
                     onUpdate { it.copy(bitrateKbps = br) }
                 }
             }
+
             val srOpts = listOf(0 to "Оригинал", 44100 to "44.1 kHz", 48000 to "48 kHz", 96000 to "96 kHz")
             OptionRow(
                 "Частота",
@@ -524,6 +808,7 @@ private fun ExportBottomSheet(
             ) { idx ->
                 onUpdate { it.copy(targetSampleRate = srOpts[idx].first) }
             }
+
             if (!settings.format.isFloat) {
                 OptionRow(
                     "Дизеринг",
@@ -533,6 +818,7 @@ private fun ExportBottomSheet(
                     onUpdate { it.copy(dither = DitherOption.entries[idx]) }
                 }
             }
+
             val ceilOpts = listOf(0.0f to "0.0 dB", -0.3f to "−0.3 dB", -1.0f to "−1.0 dB")
             OptionRow(
                 "Потолок лимитера",
@@ -541,16 +827,12 @@ private fun ExportBottomSheet(
             ) { idx ->
                 onUpdate { it.copy(ceilingDb = ceilOpts[idx].first) }
             }
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Нормализовать пики до потолка", fontSize = 13.sp)
                 Switch(checked = settings.normalize, onCheckedChange = { v -> onUpdate { it.copy(normalize = v) } })
             }
 
-            // Quality guard notices
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -569,6 +851,7 @@ private fun ExportBottomSheet(
                     Text("• ${n.text}", color = col, fontSize = 12.sp, lineHeight = 16.sp)
                 }
             }
+
             Button(
                 onClick = onConfirm,
                 modifier = Modifier.fillMaxWidth().height(48.dp)
@@ -650,12 +933,7 @@ private fun SmallChip(label: String, selected: Boolean = false, onClick: () -> U
             .clickable { onClick() }
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        Text(
-            label,
-            fontSize = 12.sp,
-            color = if (selected) BgDark else Color.White,
-            fontWeight = FontWeight.Medium
-        )
+        Text(label, fontSize = 12.sp, color = if (selected) BgDark else Color.White, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -680,12 +958,7 @@ private fun LabeledSlider(
 }
 
 @Composable
-private fun OptionRow(
-    title: String,
-    options: List<String>,
-    selectedIndex: Int,
-    onSelect: (Int) -> Unit
-) {
+private fun OptionRow(title: String, options: List<String>, selectedIndex: Int, onSelect: (Int) -> Unit) {
     Text(title, fontSize = 12.sp, color = TextMuted)
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         options.forEachIndexed { idx, label ->
@@ -696,6 +969,18 @@ private fun OptionRow(
             )
         }
     }
+}
+
+private fun sliderToHz(u: Float): Float = (u * u * u * 60f).coerceIn(-60f, 60f)
+
+private fun hzToSlider(hz: Float): Float {
+    val c = (hz / 60f).coerceIn(-1f, 1f)
+    return sign(c) * cbrt(abs(c))
+}
+
+private fun formatHzValue(hz: Float, withUnit: Boolean): String {
+    val body = if (abs(hz) < 10f) String.format("%+.2f", hz) else String.format("%+.1f", hz)
+    return if (withUnit) "$body Гц" else body
 }
 
 private fun formatTime(sec: Double): String {

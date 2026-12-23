@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CreativeDsp.h"
 #include "DspTypes.h"
 #include "DitherAndLimiter.h"
 #include "rubberband/RubberBandStretcher.h"
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 class AudioEngine : public oboe::AudioStreamDataCallback {
@@ -39,6 +41,13 @@ public:
     void setLoop(bool enabled, int64_t startFrame, int64_t endFrame);
     void updateParams(const DspParams& newParams);
 
+    // Real-time lossless 32-bit float WAV recording (lock-free from audio thread)
+    bool startLiveRecord(const std::string& wavPath, std::string& outError);
+    void stopLiveRecord();
+    bool isLiveRecording() const { return recording_.load(); }
+    int64_t getLiveRecordFrames() const { return recordedFrames_.load(); }
+    int getLiveRecordSampleRate() const { return recordSampleRate_.load(); }
+
     bool exportOffline(
         const std::string& outputPath,
         const ExportConfig& config,
@@ -60,6 +69,7 @@ private:
     void openStream(int sampleRate);
     void closeStream();
     void triggerFadeIn(int sampleRate);
+    void recordWriterLoop(std::string wavPath, int sampleRate);
 
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
@@ -94,6 +104,8 @@ private:
     float smoothedPitch_ = 0.0f;
     float smoothedTempo_ = 1.0f;
     float smoothedGainDb_ = 0.0f;
+    float smoothedFreqShift_ = 0.0f;
+    float smoothedSmear_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;
     float lastAppliedFormant_ = 999.0f;
@@ -105,7 +117,10 @@ private:
     std::atomic<bool> pendingFadeIn_{true};
     std::atomic<int64_t> pendingSeek_{-1};
 
-    SimpleReverb reverb_;
+    DcBlocker20Hz dcBlocker_;
+    FrequencyShifter freqShifter_;
+    FdnSmearReverb reverb_;
+    OrganicDrift drift_;
     PeakLimiter limiter_;
 
     std::atomic<bool> playing_{false};
@@ -115,6 +130,15 @@ private:
     std::atomic<bool> loopEnabled_{false};
     std::atomic<int64_t> loopStart_{0};
     std::atomic<int64_t> loopEnd_{0};
+
+    // Live recording state
+    SpscFloatRing recordRing_;
+    std::mutex recordMutex_;
+    std::thread recordThread_;
+    std::atomic<bool> recording_{false};
+    std::atomic<bool> recordStopFlag_{false};
+    std::atomic<int64_t> recordedFrames_{0};
+    std::atomic<int> recordSampleRate_{44100};
 
     std::atomic<float> exportProgress_{0.0f};
     std::atomic<bool> exportCancel_{false};

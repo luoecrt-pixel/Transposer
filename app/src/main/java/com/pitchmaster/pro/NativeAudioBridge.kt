@@ -7,7 +7,6 @@ object NativeAudioBridge {
 
     external fun nativeInit()
     external fun nativeRelease()
-
     external fun nativeLoadFile(
         path: String,
         extLower: String,
@@ -18,6 +17,7 @@ object NativeAudioBridge {
     external fun nativeGetTrackMeta(): LongArray
     external fun nativeGetCodecName(): String
     external fun nativeGetWaveform(bins: Int): FloatArray
+
     external fun nativeSetPlaying(play: Boolean)
     external fun nativeIsPlaying(): Boolean
     external fun nativeSeek(frame: Long)
@@ -42,8 +42,17 @@ object NativeAudioBridge {
         gainDb: Float,
         limiterEnabled: Boolean,
         ceilingDb: Float,
-        bypass: Boolean
+        bypass: Boolean,
+        smear: Float,
+        freqShiftHz: Float,
+        drift: Float
     )
+
+    external fun nativeStartLiveRecord(wavPath: String): String
+    external fun nativeStopLiveRecord()
+    external fun nativeIsLiveRecording(): Boolean
+    external fun nativeGetLiveRecordFrames(): Long
+    external fun nativeGetLiveRecordSampleRate(): Int
 
     external fun nativeExport(
         outputPath: String,

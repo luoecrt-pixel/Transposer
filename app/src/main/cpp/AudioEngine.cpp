@@ -3,7 +3,9 @@
 #include "SincResampler.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 using RB = RubberBand::RubberBandStretcher;
@@ -14,6 +16,30 @@ constexpr int32_t kSubBlock = 256;
 constexpr int32_t kScratchSize = 4096;
 constexpr float kSmoothTimeSec = 0.035f;
 constexpr float kFadeInTimeSec = 0.015f;
+
+void writeWavFloatHeader(FILE* f, uint32_t sampleRate, uint32_t dataBytes) {
+    const uint16_t channels = 2;
+    const uint16_t formatTag = 3; // IEEE float
+    const uint16_t bps = 32;
+    const uint16_t blockAlign = channels * (bps / 8);
+    const uint32_t byteRate = sampleRate * blockAlign;
+    const uint32_t riffSize = 36u + dataBytes;
+    const uint32_t fmtSize = 16u;
+
+    std::fwrite("RIFF", 1, 4, f);
+    std::fwrite(&riffSize, 4, 1, f);
+    std::fwrite("WAVE", 1, 4, f);
+    std::fwrite("fmt ", 1, 4, f);
+    std::fwrite(&fmtSize, 4, 1, f);
+    std::fwrite(&formatTag, 2, 1, f);
+    std::fwrite(&channels, 2, 1, f);
+    std::fwrite(&sampleRate, 4, 1, f);
+    std::fwrite(&byteRate, 4, 1, f);
+    std::fwrite(&blockAlign, 2, 1, f);
+    std::fwrite(&bps, 2, 1, f);
+    std::fwrite("data", 1, 4, f);
+    std::fwrite(&dataBytes, 4, 1, f);
+}
 } // namespace
 
 AudioEngine::AudioEngine() {
@@ -21,10 +47,12 @@ AudioEngine::AudioEngine() {
     inR_.resize(kScratchSize, 0.0f);
     outL_.resize(kScratchSize, 0.0f);
     outR_.resize(kScratchSize, 0.0f);
+    drift_.reset();
     SincResampler::warmUpRealtimeTable();
 }
 
 AudioEngine::~AudioEngine() {
+    stopLiveRecord();
     closeStream();
 }
 
@@ -104,7 +132,6 @@ RB::Options AudioEngine::buildRubberBandOptions(const DspParams& p, bool offline
         case 2: opts |= RB::OptionDetectorSoft; break;
         default: opts |= RB::OptionDetectorCompound; break;
     }
-    // HighConsistency prevents clicks/glitches during live pitch slider drags
     opts |= offline ? RB::OptionPitchHighQuality : RB::OptionPitchHighConsistency;
     return opts;
 }
@@ -129,7 +156,7 @@ std::unique_ptr<SS> AudioEngine::createSignalsmith(int sampleRate, const DspPara
     } else {
         ss->presetDefault(2, static_cast<float>(sr));
     }
-    ss->setTransposeSemitones(p.pitchSemitones, std::min(0.45f, 8000.0f / sr));
+    ss->setTransposeSemitones(p.pitchSemitones, std::min(0.45f, 8000.0f / static_cast<float>(sr)));
     ss->setFormantSemitones(p.preserveFormants ? p.formantSemitones : 0.0f, p.preserveFormants);
     return ss;
 }
@@ -141,6 +168,7 @@ bool AudioEngine::loadFile(
     bool overrideLossy,
     std::string& outError
 ) {
+    stopLiveRecord();
     playing_.store(false);
     closeStream();
 
@@ -188,6 +216,8 @@ bool AudioEngine::loadFile(
     smoothedPitch_ = activeParams_.pitchSemitones;
     smoothedTempo_ = activeParams_.tempoRatio;
     smoothedGainDb_ = activeParams_.gainDb;
+    smoothedFreqShift_ = activeParams_.freqShiftHz;
+    smoothedSmear_ = activeParams_.smear;
     lastAppliedPitch_ = 999.0f;
     lastAppliedTempo_ = -1.0f;
     lastAppliedFormant_ = 999.0f;
@@ -201,7 +231,10 @@ bool AudioEngine::loadFile(
         ss_ = createSignalsmith(master_.sampleRate, activeParams_);
     }
 
+    dcBlocker_.prepare(master_.sampleRate, 18.0);
+    freqShifter_.prepare(master_.sampleRate);
     reverb_.prepare(master_.sampleRate);
+    drift_.reset();
     limiter_.prepare(master_.sampleRate);
     triggerFadeIn(master_.sampleRate);
     openStream(master_.sampleRate);
@@ -229,6 +262,9 @@ void AudioEngine::seekToFrame(int64_t frame) {
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
+        dcBlocker_.reset();
+        freqShifter_.reset();
+        reverb_.reset();
         pendingFadeIn_.store(true);
     }
 }
@@ -262,7 +298,6 @@ void AudioEngine::updateParams(const DspParams& newParams) {
         }
     }
 
-    // Destroy retired stretchers outside the mutex
     oldRb.reset();
     oldSs.reset();
 
@@ -285,6 +320,87 @@ void AudioEngine::updateParams(const DspParams& newParams) {
         pendingParams_ = newParams;
         paramsDirty_ = true;
     }
+}
+
+bool AudioEngine::startLiveRecord(const std::string& wavPath, std::string& outError) {
+    std::lock_guard<std::mutex> lock(recordMutex_);
+    if (recording_.load()) {
+        outError = "Запись уже идёт";
+        return false;
+    }
+    int sr = masterSampleRate_.load();
+    if (sr <= 0 || totalFrames_.load() <= 0) {
+        outError = "Сначала откройте аудиофайл";
+        return false;
+    }
+    if (stream_ && stream_->getSampleRate() > 0) {
+        sr = stream_->getSampleRate();
+    }
+
+    if (recordThread_.joinable()) {
+        recordStopFlag_.store(true);
+        recordThread_.join();
+    }
+
+    // Quick test that path is writable
+    FILE* test = std::fopen(wavPath.c_str(), "wb");
+    if (!test) {
+        outError = "Не удалось создать файл записи";
+        return false;
+    }
+    std::fclose(test);
+
+    recordRing_.reset();
+    recordedFrames_.store(0);
+    recordSampleRate_.store(sr);
+    recordStopFlag_.store(false);
+    recording_.store(true, std::memory_order_release);
+
+    recordThread_ = std::thread(&AudioEngine::recordWriterLoop, this, wavPath, sr);
+    return true;
+}
+
+void AudioEngine::stopLiveRecord() {
+    std::lock_guard<std::mutex> lock(recordMutex_);
+    if (!recording_.load() && !recordThread_.joinable()) return;
+    recording_.store(false, std::memory_order_release);
+    recordStopFlag_.store(true, std::memory_order_release);
+    if (recordThread_.joinable()) {
+        recordThread_.join();
+    }
+}
+
+void AudioEngine::recordWriterLoop(std::string wavPath, int sampleRate) {
+    FILE* f = std::fopen(wavPath.c_str(), "wb");
+    if (!f) {
+        recording_.store(false, std::memory_order_release);
+        return;
+    }
+
+    writeWavFloatHeader(f, static_cast<uint32_t>(sampleRate), 0u);
+    std::vector<float> chunk(8192);
+    uint64_t totalFloats = 0;
+
+    while (true) {
+        size_t got = recordRing_.pop(chunk.data(), chunk.size());
+        if (got > 0) {
+            std::fwrite(chunk.data(), sizeof(float), got, f);
+            totalFloats += got;
+            recordedFrames_.store(static_cast<int64_t>(totalFloats / 2), std::memory_order_relaxed);
+        } else {
+            if (recordStopFlag_.load(std::memory_order_acquire)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    }
+
+    // Clamp WAV32 data size safely below 4 GB
+    uint64_t dataBytes64 = totalFloats * sizeof(float);
+    uint32_t dataBytes = (dataBytes64 > 0xFFFFF000ull) ? 0xFFFFF000u : static_cast<uint32_t>(dataBytes64);
+    std::fseek(f, 0, SEEK_SET);
+    writeWavFloatHeader(f, static_cast<uint32_t>(sampleRate), dataBytes);
+    std::fclose(f);
 }
 
 std::vector<float> AudioEngine::getWaveformPeaks(int numBins) const {
@@ -369,6 +485,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
+        dcBlocker_.reset();
+        freqShifter_.reset();
+        reverb_.reset();
         triggerFadeIn(sr);
     }
 
@@ -381,7 +500,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     int32_t offset = 0;
     while (offset < numFrames && playing_.load()) {
         const int32_t block = std::min(kSubBlock, numFrames - offset);
-        const float alpha = 1.0f - std::exp(-static_cast<float>(block) / (kSmoothTimeSec * static_cast<float>(sr)));
+        const float dtSec = static_cast<float>(block) / static_cast<float>(sr);
+        const float alpha = 1.0f - std::exp(-dtSec / kSmoothTimeSec);
 
         const float prevTempo = smoothedTempo_;
         const float prevGainLin = dbToLinear(smoothedGainDb_);
@@ -389,10 +509,20 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         smoothedPitch_ += (p.pitchSemitones - smoothedPitch_) * alpha;
         smoothedTempo_ += (p.tempoRatio - smoothedTempo_) * alpha;
         smoothedGainDb_ += (p.gainDb - smoothedGainDb_) * alpha;
+        smoothedFreqShift_ += (p.freqShiftHz - smoothedFreqShift_) * alpha;
+        smoothedSmear_ += (p.smear - smoothedSmear_) * alpha;
 
         if (std::abs(p.pitchSemitones - smoothedPitch_) < 1e-4f) smoothedPitch_ = p.pitchSemitones;
         if (std::abs(p.tempoRatio - smoothedTempo_) < 1e-4f) smoothedTempo_ = p.tempoRatio;
         if (std::abs(p.gainDb - smoothedGainDb_) < 1e-4f) smoothedGainDb_ = p.gainDb;
+        if (std::abs(p.freqShiftHz - smoothedFreqShift_) < 1e-4f) smoothedFreqShift_ = p.freqShiftHz;
+        if (std::abs(p.smear - smoothedSmear_) < 1e-4f) smoothedSmear_ = p.smear;
+
+        const OrganicDrift::Values dv = drift_.advance(dtSec, p.drift);
+        const float effPitch = std::clamp(smoothedPitch_ + dv.pitchSemitones, -24.5f, 24.5f);
+        const float effFreqShift = smoothedFreqShift_ + dv.freqHz;
+        const float panL = 1.0f - std::max(0.0f, dv.pan);
+        const float panR = 1.0f + std::min(0.0f, dv.pan);
 
         const float nextGainLin = dbToLinear(smoothedGainDb_);
 
@@ -417,8 +547,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         }
 
         if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
-            const double r0 = std::clamp(static_cast<double>(prevTempo), 0.25, 3.0);
-            const double r1 = std::clamp(static_cast<double>(smoothedTempo_), 0.25, 3.0);
+            const double driftRatio = std::pow(2.0, static_cast<double>(dv.pitchSemitones) / 12.0);
+            const double r0 = std::clamp(static_cast<double>(prevTempo) * driftRatio, 0.25, 3.0);
+            const double r1 = std::clamp(static_cast<double>(smoothedTempo_) * driftRatio, 0.25, 3.0);
             const double rStep = (r1 - r0) / static_cast<double>(block);
             double rate = r0;
             for (int32_t i = 0; i < block; ++i) {
@@ -437,12 +568,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 rate += rStep;
             }
         } else if (p.engine == static_cast<int>(EngineType::SIGNALSMITH) && ss_) {
-            if (std::abs(smoothedPitch_ - lastAppliedPitch_) > 1e-4f ||
+            if (std::abs(effPitch - lastAppliedPitch_) > 1e-4f ||
                 std::abs(p.formantSemitones - lastAppliedFormant_) > 1e-4f ||
                 p.preserveFormants != lastAppliedPreserve_) {
-                ss_->setTransposeSemitones(smoothedPitch_, std::min(0.45f, 8000.0f / static_cast<float>(sr)));
+                ss_->setTransposeSemitones(effPitch, std::min(0.45f, 8000.0f / static_cast<float>(sr)));
                 ss_->setFormantSemitones(p.preserveFormants ? p.formantSemitones : 0.0f, p.preserveFormants);
-                lastAppliedPitch_ = smoothedPitch_;
+                lastAppliedPitch_ = effPitch;
                 lastAppliedFormant_ = p.formantSemitones;
                 lastAppliedPreserve_ = p.preserveFormants;
             }
@@ -473,9 +604,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 rb_->setTimeRatio(1.0 / std::clamp(static_cast<double>(smoothedTempo_), 0.25, 3.0));
                 lastAppliedTempo_ = smoothedTempo_;
             }
-            if (std::abs(smoothedPitch_ - lastAppliedPitch_) > 1e-4f) {
-                rb_->setPitchScale(std::pow(2.0, static_cast<double>(smoothedPitch_) / 12.0));
-                lastAppliedPitch_ = smoothedPitch_;
+            if (std::abs(effPitch - lastAppliedPitch_) > 1e-4f) {
+                rb_->setPitchScale(std::pow(2.0, static_cast<double>(effPitch) / 12.0));
+                lastAppliedPitch_ = effPitch;
             }
             if (std::abs(p.formantSemitones - lastAppliedFormant_) > 1e-4f ||
                 p.preserveFormants != lastAppliedPreserve_) {
@@ -520,15 +651,21 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             }
         }
 
+        const float effRevMix = std::clamp(std::max(p.reverbMix, smoothedSmear_ * 0.85f), 0.0f, 0.95f);
+        const float effRevRoom = std::clamp(std::max(p.reverbRoom, 0.45f + smoothedSmear_ * 0.48f), 0.1f, 0.96f);
+        const float effRevDamp = std::clamp(std::max(p.reverbDamp, 0.25f + smoothedSmear_ * 0.55f), 0.05f, 0.95f);
+
         const float ceilLin = dbToLinear(p.limiterCeilingDb);
         const float gainStep = (nextGainLin - prevGainLin) / static_cast<float>(block);
         float gain = prevGainLin;
         for (int32_t i = 0; i < block; ++i) {
             float l = outL_[static_cast<size_t>(i)];
             float r = outR_[static_cast<size_t>(i)];
-            reverb_.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
-            l *= gain;
-            r *= gain;
+            freqShifter_.processStereo(l, r, effFreqShift);
+            reverb_.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, smoothedSmear_);
+            dcBlocker_.processStereo(l, r);
+            l *= gain * panL;
+            r *= gain * panR;
             if (p.limiterEnabled) {
                 limiter_.processStereo(l, r, ceilLin);
             }
@@ -546,6 +683,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
     }
 
     readPos_.store(pos);
+
+    if (recording_.load(std::memory_order_acquire) && offset > 0) {
+        recordRing_.push(out, static_cast<size_t>(offset * 2));
+    }
+
     return oboe::DataCallbackResult::Continue;
 }
 
@@ -559,6 +701,7 @@ bool AudioEngine::exportOffline(
         return false;
     }
 
+    stopLiveRecord();
     playing_.store(false);
     exportCancel_.store(false);
     exportProgress_.store(0.01f);
@@ -577,7 +720,7 @@ bool AudioEngine::exportOffline(
 
     AudioBufferStereo rendered;
     rendered.sampleRate = sr;
-    int64_t estOut = static_cast<int64_t>(total / tempo) + sr;
+    int64_t estOut = static_cast<int64_t>(total / tempo) + sr * 4;
     rendered.left.reserve(static_cast<size_t>(estOut));
     rendered.right.reserve(static_cast<size_t>(estOut));
 
@@ -670,17 +813,47 @@ bool AudioEngine::exportOffline(
 
     if (exportCancel_.load()) { outError = "Отменено"; return false; }
 
+    // Apply post-FX (frequency shift, stereo FDN reverb/smear, DC blocker, drift pan, gain)
     if (!p.bypass) {
-        SimpleReverb rev;
+        const float effRevMix = std::clamp(std::max(p.reverbMix, p.smear * 0.85f), 0.0f, 0.95f);
+        const float effRevRoom = std::clamp(std::max(p.reverbRoom, 0.45f + p.smear * 0.48f), 0.1f, 0.96f);
+        const float effRevDamp = std::clamp(std::max(p.reverbDamp, 0.25f + p.smear * 0.55f), 0.05f, 0.95f);
+
+        // Append tail so reverb/smear doesn't cut off abruptly at the end
+        if (effRevMix > 0.01f || p.smear > 0.01f) {
+            float tailSec = 1.0f + effRevRoom * 3.5f;
+            size_t tailFrames = static_cast<size_t>(tailSec * static_cast<float>(sr));
+            rendered.left.insert(rendered.left.end(), tailFrames, 0.0f);
+            rendered.right.insert(rendered.right.end(), tailFrames, 0.0f);
+        }
+
+        FrequencyShifter fs;
+        fs.prepare(sr);
+        FdnSmearReverb rev;
         rev.prepare(sr);
+        DcBlocker20Hz dc;
+        dc.prepare(sr, 18.0);
+        OrganicDrift dr;
+        dr.reset();
+
         float gain = dbToLinear(p.gainDb);
         int64_t n = rendered.frames();
+        const float dtSub = static_cast<float>(kSubBlock) / static_cast<float>(sr);
+        OrganicDrift::Values dv{};
+
         for (int64_t i = 0; i < n; ++i) {
+            if ((i & (kSubBlock - 1)) == 0) {
+                dv = dr.advance(dtSub, p.drift);
+            }
             float l = rendered.left[static_cast<size_t>(i)];
             float r = rendered.right[static_cast<size_t>(i)];
-            rev.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
-            rendered.left[static_cast<size_t>(i)] = l * gain;
-            rendered.right[static_cast<size_t>(i)] = r * gain;
+            fs.processStereo(l, r, p.freqShiftHz + dv.freqHz);
+            rev.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, p.smear);
+            dc.processStereo(l, r);
+            float panL = 1.0f - std::max(0.0f, dv.pan);
+            float panR = 1.0f + std::min(0.0f, dv.pan);
+            rendered.left[static_cast<size_t>(i)] = l * gain * panL;
+            rendered.right[static_cast<size_t>(i)] = r * gain * panR;
         }
     }
 

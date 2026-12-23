@@ -3,10 +3,10 @@ package com.pitchmaster.pro
 import kotlin.math.abs
 
 enum class AudioEngineType(val id: Int, val label: String, val desc: String) {
-    RUBBERBAND_R3(0, "Rubber Band R3", "Студийное качество (2-проходный экспорт)"),
-    RUBBERBAND_R2(1, "Rubber Band R2", "Классический, ручные настройки фазы/атак"),
-    SIGNALSMITH(2, "Signalsmith", "Мягкий звук, настройка перекрытия"),
-    TAPE_SINC(3, "Tape (Sinc)", "Как винил/плёнка, без фазовых искажений")
+    RUBBERBAND_R3(0, "Rubber Band R3", "Высокая точность (2-проходный экспорт)"),
+    RUBBERBAND_R2(1, "Rubber Band R2", "Классический, ручные настройки фазы и атак"),
+    SIGNALSMITH(2, "Signalsmith", "Мягкий звук, настройка перекрытия и формант"),
+    TAPE_SINC(3, "Tape (Sinc)", "Синхронно со скоростью (как плёнка), без фазовых искажений")
 }
 
 enum class DitherOption(val id: Int, val label: String) {
@@ -83,7 +83,16 @@ data class DspState(
     val gainDb: Float = 0f,
     val limiterEnabled: Boolean = true,
     val limiterCeilingDb: Float = -0.3f,
-    val bypass: Boolean = false
+    val bypass: Boolean = false,
+    // Creative macro parameters
+    val smear: Float = 0f,
+    val freqShiftHz: Float = 0f,
+    val drift: Float = 0f
+)
+
+data class UserPreset(
+    val name: String,
+    val state: DspState
 )
 
 data class ExportSettings(
@@ -96,7 +105,6 @@ data class ExportSettings(
 )
 
 enum class WarningLevel { OK, INFO, WARN }
-
 data class QualityNotice(val level: WarningLevel, val text: String)
 
 object QualityAnalyzer {
@@ -109,7 +117,6 @@ object QualityAnalyzer {
             else -> source.sampleRate
         }
 
-        // Format transcoding checks
         when {
             source.isLossy && fmt.isLossy -> list.add(
                 QualityNotice(WarningLevel.WARN, "Повторное сжатие с потерями (${source.codec} → ${fmt.label}). Чтобы не терять качество дважды, выберите WAV или FLAC.")
@@ -125,21 +132,19 @@ object QualityAnalyzer {
             )
         }
 
-        // Bit depth & dithering checks
         if (fmt.isFloat) {
             list.add(QualityNotice(WarningLevel.OK, "32-bit float сохраняет полный динамический диапазон DSP-обработки. Дизеринг не требуется."))
         } else {
             if (settings.dither == DitherOption.NONE) {
                 list.add(QualityNotice(WarningLevel.WARN, "Снижение разрядности 32-bit float → ${fmt.bitDepth}-bit с выключенным дизерингом может добавить искажения квантования в тихих местах."))
             } else {
-                list.add(QualityNotice(WarningLevel.OK, "Снижение 32-bit float → ${fmt.bitDepth}-bit: включён дизеринг (${settings.dither.label})."))
+                list.add(QualityNotice(WarningLevel.OK, "Снижение разрядности 32-bit float → ${fmt.bitDepth}-bit: включён дизеринг (${settings.dither.label})."))
             }
             if (!source.isLossy && source.bitsPerSample >= 24 && fmt.bitDepth == 16) {
                 list.add(QualityNotice(WarningLevel.INFO, "Исходник 24/32-bit, экспорт в 16-bit. Для архивного качества лучше выбрать 24-bit."))
             }
         }
 
-        // Sample rate checks
         if (source.sampleRate > 0 && effSr != source.sampleRate) {
             if (fmt == ExportFormat.OGG_OPUS && settings.targetSampleRate == 0) {
                 list.add(QualityNotice(WarningLevel.INFO, "Opus требует 48 kHz: будет выполнена передискретизация ${source.sampleRate} → 48000 Hz (Kaiser-Sinc 128-tap)."))
@@ -152,10 +157,10 @@ object QualityAnalyzer {
             list.add(QualityNotice(WarningLevel.OK, "Частота дискретизации сохраняется без изменений (${source.sampleRate} Hz)."))
         }
 
-        // Headroom check for lossy
         if (fmt.isLossy && abs(settings.ceilingDb) < 0.8f) {
             list.add(QualityNotice(WarningLevel.WARN, "Для ${fmt.label} рекомендуется потолок лимитера −1.0 dBFS, чтобы избежать клиппинга при декодировании."))
         }
+
         return list
     }
 }
