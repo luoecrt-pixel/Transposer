@@ -75,7 +75,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     var showExpert by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var editField by remember { mutableStateOf<String?>(null) } // "pitch", "tempo", "freq"
-    var isMacroMode by remember { mutableStateOf(true) }
 
     LaunchedEffect(ui.statusMessage) {
         ui.statusMessage?.let {
@@ -256,18 +255,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 }
             }
 
-            // Mode Switcher: Макро / Точно
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(CardDark)
-                    .padding(4.dp)
-            ) {
-                ModeTab("Макро", isMacroMode, Modifier.weight(1f)) { isMacroMode = true }
-                ModeTab("Точно", !isMacroMode, Modifier.weight(1f)) { isMacroMode = false }
-            }
-
             // Built-in presets
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PresetChip("Сброс") { vm.applyPreset("reset") }
@@ -304,24 +291,15 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 }
             }
 
-            if (isMacroMode) {
-                MacroScreenContent(
-                    dsp = ui.dsp,
-                    vm = vm,
-                    onEditPitch = { editField = "pitch" },
-                    onEditFreq = { editField = "freq" }
-                )
-            } else {
-                ProScreenContent(
-                    dsp = ui.dsp,
-                    vm = vm,
-                    showExpert = showExpert,
-                    onToggleExpert = { showExpert = !showExpert },
-                    onEditPitch = { editField = "pitch" },
-                    onEditTempo = { editField = "tempo" },
-                    onEditFreq = { editField = "freq" }
-                )
-            }
+            ProScreenContent(
+                dsp = ui.dsp,
+                vm = vm,
+                showExpert = showExpert,
+                onToggleExpert = { showExpert = !showExpert },
+                onEditPitch = { editField = "pitch" },
+                onEditTempo = { editField = "tempo" },
+                onEditFreq = { editField = "freq" }
+            )
 
             if (ui.isExporting) {
                 CardBox {
@@ -421,97 +399,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 showExportSheet = false
                 exportLauncher.launch(vm.suggestedExportFileName())
             }
-        )
-    }
-}
-
-@Composable
-private fun MacroScreenContent(
-    dsp: DspState,
-    vm: MainViewModel,
-    onEditPitch: () -> Unit,
-    onEditFreq: () -> Unit
-) {
-    CardBox {
-        MacroSlider(
-            title = "Тональность",
-            desc = "Сдвигает высоту всех нот в полутонах. С привязкой меняет и скорость, как на плёнке (без искажений).",
-            valueText = String.format("%+.2f ст", dsp.pitchSemitones),
-            onValueClick = onEditPitch,
-            value = dsp.pitchSemitones,
-            range = -24f..24f,
-            onChange = { vm.setPitch(it) },
-            onReset = { vm.setPitch(0f) }
-        )
-        Row(
-            Modifier.fillMaxWidth().padding(bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text("Менять вместе со скоростью", fontSize = 12.sp, color = TextMuted)
-            Switch(checked = dsp.linkPitchTempo, onCheckedChange = { vm.toggleLink(it) })
-        }
-
-        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
-
-        val formantVal = if (dsp.preserveFormants) dsp.formantSemitones else 0f
-        MacroSlider(
-            title = "Глубина тембра",
-            desc = "Сдвигает форманты, не меняя высоту нот. Вниз — звук массивнее и глубже, вверх — тоньше.",
-            valueText = String.format("%+.1f ст", formantVal),
-            value = formantVal,
-            range = -12f..12f,
-            onChange = { vm.setMacroFormant(it) },
-            onReset = { vm.setMacroFormant(0f) }
-        )
-
-        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
-
-        MacroSlider(
-            title = "Размытие",
-            desc = "Смягчает резкие атаки, слегка приглушает верха и добавляет длинный стерео-хвост (реверберация).",
-            valueText = "${(dsp.smear * 100).toInt()}%",
-            value = dsp.smear,
-            range = 0f..1f,
-            onChange = { v -> vm.updateDsp { it.copy(smear = v) } },
-            onReset = { vm.updateDsp { it.copy(smear = 0f) } }
-        )
-
-        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
-
-        val freqSliderPos = hzToSlider(dsp.freqShiftHz)
-        MacroSlider(
-            title = "Сдвиг частот",
-            desc = "Прибавляет или вычитает одинаковое число герц ко всем частотам. На ±0,5–3 Гц даёт лёгкое движение, выше — меняет гармонию.",
-            valueText = formatHzValue(dsp.freqShiftHz, withUnit = true),
-            onValueClick = onEditFreq,
-            value = freqSliderPos,
-            range = -1f..1f,
-            onChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
-            onReset = { vm.updateDsp { it.copy(freqShiftHz = 0f) } }
-        )
-
-        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 8.dp))
-
-        MacroSlider(
-            title = "Авто-дрейф",
-            desc = "Плавное неповторяющееся отклонение тона (до ±0,25 ст) и стереобаланса во времени.",
-            valueText = "${(dsp.drift * 100).toInt()}%",
-            value = dsp.drift,
-            range = 0f..1f,
-            onChange = { v -> vm.updateDsp { it.copy(drift = v) } },
-            onReset = { vm.updateDsp { it.copy(drift = 0f) } }
-        )
-    }
-
-    CardBox {
-        LabeledSlider("Громкость", dsp.gainDb, -12f..6f, String.format("%+.1f dB", dsp.gainDb)) { v ->
-            vm.updateDsp { it.copy(gainDb = v) }
-        }
-        Text(
-            "Нажмите красную кнопку в плеере, чтобы записать живые переходы в WAV 32-bit float без потерь.",
-            fontSize = 11.sp,
-            color = TextMuted
         )
     }
 }
@@ -648,21 +535,34 @@ private fun ProScreenContent(
     CardBox {
         Text("Эффекты и выход", fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
-        LabeledSlider("Размытие (диффузия + ВЧ + хвост)", dsp.smear, 0f..1f, "${(dsp.smear * 100).toInt()}%") { v ->
-            vm.updateDsp { it.copy(smear = v) }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("Сдвиг частот (Гц)", fontSize = 13.sp)
-            ValuePill(formatHzValue(dsp.freqShiftHz, withUnit = true), onEditFreq)
-        }
-        Slider(
-            value = hzToSlider(dsp.freqShiftHz),
-            onValueChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
-            valueRange = -1f..1f
+        EffectSlider(
+            title = "Размытие",
+            desc = "Смягчает атаки, приглушает верха и добавляет длинный стерео-хвост (реверберация).",
+            valueText = "${(dsp.smear * 100).toInt()}%",
+            value = dsp.smear,
+            range = 0f..1f,
+            onChange = { v -> vm.updateDsp { it.copy(smear = v) } },
+            onReset = { vm.updateDsp { it.copy(smear = 0f) } }
         )
-        LabeledSlider("Авто-дрейф", dsp.drift, 0f..1f, "${(dsp.drift * 100).toInt()}%") { v ->
-            vm.updateDsp { it.copy(drift = v) }
-        }
+        EffectSlider(
+            title = "Сдвиг частот (Гц)",
+            desc = "Прибавляет или вычитает одинаковое число герц ко всем частотам (в отличие от тональности).",
+            valueText = formatHzValue(dsp.freqShiftHz, withUnit = true),
+            onValueClick = onEditFreq,
+            value = hzToSlider(dsp.freqShiftHz),
+            range = -1f..1f,
+            onChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
+            onReset = { vm.updateDsp { it.copy(freqShiftHz = 0f) } }
+        )
+        EffectSlider(
+            title = "Авто-дрейф",
+            desc = "Плавное неповторяющееся отклонение тона (до ±0,25 ст) и стереобаланса во времени.",
+            valueText = "${(dsp.drift * 100).toInt()}%",
+            value = dsp.drift,
+            range = 0f..1f,
+            onChange = { v -> vm.updateDsp { it.copy(drift = v) } },
+            onReset = { vm.updateDsp { it.copy(drift = 0f) } }
+        )
         HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
         LabeledSlider("Стерео-реверберация (Mix)", dsp.reverbMix, 0f..1f, "${(dsp.reverbMix * 100).toInt()}%") { v ->
             vm.updateDsp { it.copy(reverbMix = v) }
@@ -688,7 +588,7 @@ private fun ProScreenContent(
 }
 
 @Composable
-private fun MacroSlider(
+private fun EffectSlider(
     title: String,
     desc: String,
     valueText: String,
@@ -699,7 +599,7 @@ private fun MacroSlider(
     onValueClick: (() -> Unit)? = null
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        Text(title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        Text(title, fontWeight = FontWeight.Medium, fontSize = 13.sp)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ValuePill(valueText, onValueClick ?: onReset)
             if (abs(value) > 0.005f) {
@@ -717,25 +617,6 @@ private fun MacroSlider(
     }
     Text(desc, fontSize = 11.sp, color = TextMuted, lineHeight = 15.sp)
     Slider(value = value, onValueChange = onChange, valueRange = range)
-}
-
-@Composable
-private fun ModeTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (selected) Accent else Color.Transparent)
-            .clickable { onClick() }
-            .padding(vertical = 8.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            label,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (selected) BgDark else TextMuted
-        )
-    }
 }
 
 @Composable

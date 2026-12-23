@@ -117,7 +117,6 @@ private:
     std::atomic<bool> pendingFadeIn_{true};
     std::atomic<int64_t> pendingSeek_{-1};
 
-    DcBlocker20Hz dcBlocker_;
     FrequencyShifter freqShifter_;
     FdnSmearReverb reverb_;
     OrganicDrift drift_;

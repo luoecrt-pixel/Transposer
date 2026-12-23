@@ -231,7 +231,6 @@ bool AudioEngine::loadFile(
         ss_ = createSignalsmith(master_.sampleRate, activeParams_);
     }
 
-    dcBlocker_.prepare(master_.sampleRate, 18.0);
     freqShifter_.prepare(master_.sampleRate);
     reverb_.prepare(master_.sampleRate);
     drift_.reset();
@@ -262,7 +261,6 @@ void AudioEngine::seekToFrame(int64_t frame) {
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
-        dcBlocker_.reset();
         freqShifter_.reset();
         reverb_.reset();
         pendingFadeIn_.store(true);
@@ -485,7 +483,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
-        dcBlocker_.reset();
         freqShifter_.reset();
         reverb_.reset();
         triggerFadeIn(sr);
@@ -663,7 +660,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             float r = outR_[static_cast<size_t>(i)];
             freqShifter_.processStereo(l, r, effFreqShift);
             reverb_.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, smoothedSmear_);
-            dcBlocker_.processStereo(l, r);
             l *= gain * panL;
             r *= gain * panR;
             if (p.limiterEnabled) {
@@ -813,7 +809,7 @@ bool AudioEngine::exportOffline(
 
     if (exportCancel_.load()) { outError = "Отменено"; return false; }
 
-    // Apply post-FX (frequency shift, stereo FDN reverb/smear, DC blocker, drift pan, gain)
+    // Apply post-FX (frequency shift, stereo FDN reverb/smear, drift pan, gain)
     if (!p.bypass) {
         const float effRevMix = std::clamp(std::max(p.reverbMix, p.smear * 0.85f), 0.0f, 0.95f);
         const float effRevRoom = std::clamp(std::max(p.reverbRoom, 0.45f + p.smear * 0.48f), 0.1f, 0.96f);
@@ -831,8 +827,6 @@ bool AudioEngine::exportOffline(
         fs.prepare(sr);
         FdnSmearReverb rev;
         rev.prepare(sr);
-        DcBlocker20Hz dc;
-        dc.prepare(sr, 18.0);
         OrganicDrift dr;
         dr.reset();
 
@@ -849,7 +843,6 @@ bool AudioEngine::exportOffline(
             float r = rendered.right[static_cast<size_t>(i)];
             fs.processStereo(l, r, p.freqShiftHz + dv.freqHz);
             rev.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, p.smear);
-            dc.processStereo(l, r);
             float panL = 1.0f - std::max(0.0f, dv.pan);
             float panR = 1.0f + std::min(0.0f, dv.pan);
             rendered.left[static_cast<size_t>(i)] = l * gain * panL;
