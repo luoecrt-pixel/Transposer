@@ -50,6 +50,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _ui = MutableStateFlow(UiState(userPresets = loadUserPresets()))
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
+    @Volatile private var recordStopping = false
     private fun liveTempFile(): File = File(getApplication<Application>().cacheDir, "live_rec.wav")
 
     init {
@@ -96,15 +97,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadUri(uri: Uri) {
+        if (_ui.value.isExporting || _ui.value.isLoading || _ui.value.isLiveRecording || recordStopping) return
         val ctx = getApplication<Application>()
         _ui.update { it.copy(isLoading = true, statusMessage = null, isPlaying = false, isLiveRecording = false) }
         viewModelScope.launch(Dispatchers.IO) {
+            var rawFile: File? = null
+            var decodedWav: File? = null
             try {
+                ctx.cacheDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("src_input.") || f.name == "src_decoded.wav") {
+                        f.delete()
+                    }
+                }
                 val fileName = queryDisplayName(uri) ?: "audio"
                 val ext = fileName.substringAfterLast('.', "").lowercase()
-                val rawFile = File(ctx.cacheDir, "src_input.${ext.ifEmpty { "bin" }}")
+                val safeExt = ext.filter { it.isLetterOrDigit() }.ifEmpty { "bin" }
+                val inFile = File(ctx.cacheDir, "src_input.$safeExt")
+                rawFile = inFile
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(rawFile).use { output -> input.copyTo(output) }
+                    FileOutputStream(inFile).use { output -> input.copyTo(output) }
                 } ?: error("Не удалось прочитать файл")
 
                 val loadFile: File
@@ -112,13 +123,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 var overrideCodec = ""
                 var overrideLossy = false
 
-                if (ext in listOf("wav", "wave", "flac", "mp3")) {
-                    loadFile = rawFile
-                    loadExt = ext
+                if (safeExt in listOf("wav", "wave", "flac", "mp3")) {
+                    loadFile = inFile
+                    loadExt = safeExt
                 } else {
-                    val decodedWav = File(ctx.cacheDir, "src_decoded.wav")
-                    val info = AndroidCodecHelper.decodeToFloatWav(rawFile, decodedWav)
-                    loadFile = decodedWav
+                    val decFile = File(ctx.cacheDir, "src_decoded.wav")
+                    decodedWav = decFile
+                    val info = AndroidCodecHelper.decodeToFloatWav(inFile, decFile)
+                    loadFile = decFile
                     loadExt = "wav"
                     overrideCodec = info.codecLabel
                     overrideLossy = info.isLossy
@@ -164,6 +176,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: Exception) {
                 _ui.update { it.copy(isLoading = false, statusMessage = "Ошибка загрузки: ${e.message}") }
+            } finally {
+                rawFile?.delete()
+                decodedWav?.delete()
             }
         }
     }
@@ -212,11 +227,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updateDsp { d ->
             if (d.linkPitchTempo) {
                 val tempo = (2.0.pow(clamped / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
-                d.copy(
-                    pitchSemitones = clamped,
-                    tempoPercent = tempo,
-                    engine = if (d.autoTapeWhenLinked) AudioEngineType.TAPE_SINC else d.engine
-                )
+                d.copy(pitchSemitones = clamped, tempoPercent = tempo)
             } else {
                 d.copy(pitchSemitones = clamped)
             }
@@ -228,11 +239,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updateDsp { d ->
             if (d.linkPitchTempo) {
                 val pitch = (12.0 * ln(clamped / 100.0) / ln(2.0)).toFloat().coerceIn(-24f, 24f)
-                d.copy(
-                    tempoPercent = clamped,
-                    pitchSemitones = pitch,
-                    engine = if (d.autoTapeWhenLinked) AudioEngineType.TAPE_SINC else d.engine
-                )
+                d.copy(tempoPercent = clamped, pitchSemitones = pitch)
             } else {
                 d.copy(tempoPercent = clamped)
             }
@@ -243,11 +250,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updateDsp { d ->
             if (linked) {
                 val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
-                d.copy(
-                    linkPitchTempo = true,
-                    tempoPercent = tempo,
-                    engine = if (d.autoTapeWhenLinked) AudioEngineType.TAPE_SINC else d.engine
-                )
+                d.copy(linkPitchTempo = true, tempoPercent = tempo)
             } else {
                 d.copy(
                     linkPitchTempo = false,
@@ -257,19 +260,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setMacroFormant(semitones: Float) {
-        val clamped = semitones.coerceIn(-12f, 12f)
+    fun selectEngine(eng: AudioEngineType) {
         updateDsp { d ->
-            val active = abs(clamped) > 0.05f
-            val nextEngine = if (active && d.engine == AudioEngineType.TAPE_SINC) {
-                AudioEngineType.SIGNALSMITH
-            } else d.engine
-            d.copy(
-                engine = nextEngine,
-                linkPitchTempo = if (active && d.engine == AudioEngineType.TAPE_SINC) false else d.linkPitchTempo,
-                preserveFormants = active,
-                formantSemitones = if (active) clamped else 0f
-            )
+            when {
+                eng == AudioEngineType.TAPE_SINC -> {
+                    val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
+                    d.copy(engine = eng, linkPitchTempo = true, tempoPercent = tempo)
+                }
+                d.engine == AudioEngineType.TAPE_SINC -> {
+                    d.copy(engine = eng, linkPitchTempo = false)
+                }
+                else -> d.copy(engine = eng)
+            }
         }
     }
 
@@ -282,20 +284,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun applyPreset(name: String) {
         val next = when (name) {
             "reset" -> DspState()
-            "deep_blur" -> DspState(
-                engine = AudioEngineType.SIGNALSMITH,
-                signalsmithMode = 0,
-                pitchSemitones = -5f,
-                preserveFormants = true,
-                formantSemitones = -4f,
-                smear = 0.55f,
-                drift = 0.35f
-            )
             "detune_hz" -> DspState(
                 engine = AudioEngineType.RUBBERBAND_R3,
-                freqShiftHz = 1.8f,
-                smear = 0.25f,
-                drift = 0.45f
+                freqShiftHz = 1.8f
             )
             "slowed" -> DspState(
                 engine = AudioEngineType.TAPE_SINC,
@@ -307,14 +298,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 reverbDamp = 0.40f
             )
             "432hz" -> DspState(pitchSemitones = -0.3177f)
-            "vocal" -> DspState(
-                engine = AudioEngineType.RUBBERBAND_R3,
-                preserveFormants = true
-            )
             else -> _ui.value.dsp
         }
         _ui.update { it.copy(dsp = next) }
         pushDsp(next)
+    }
+
+    fun updateCurveNode(index: Int, transform: (PitchCurveNode) -> PitchCurveNode) {
+        updateDsp { d ->
+            if (index !in d.curveNodes.indices) return@updateDsp d
+            val list = d.curveNodes.toMutableList()
+            val updated = transform(list[index])
+            list[index] = updated.copy(
+                freqHz = updated.freqHz.coerceIn(20f, 20000f),
+                gainSt = updated.gainSt.coerceIn(-12f, 12f),
+                q = updated.q.coerceIn(0.15f, 8.0f)
+            )
+            d.copy(curveNodes = list)
+        }
+    }
+
+    fun resetPitchCurve() {
+        updateDsp { it.copy(curveNodes = defaultPitchCurveNodes()) }
     }
 
     fun applyUserPreset(preset: UserPreset) {
@@ -339,40 +344,48 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleLiveRecord() {
-        if (!_ui.value.track.isLoaded) return
-        if (_ui.value.isLiveRecording) {
+        val state = _ui.value
+        if (!state.track.isLoaded || state.isExporting || state.isLoading || recordStopping) return
+        if (state.isLiveRecording) {
+            recordStopping = true
             viewModelScope.launch(Dispatchers.IO) {
-                NativeAudioBridge.nativeStopLiveRecord()
-                val frames = NativeAudioBridge.nativeGetLiveRecordFrames()
-                val f = liveTempFile()
-                withContext(Dispatchers.Main) {
-                    if (frames > 0 && f.exists()) {
-                        val base = _ui.value.track.fileName.substringBeforeLast('.').ifEmpty { "recording" }
-                        val stamp = (System.currentTimeMillis() / 1000L) % 10000L
-                        _ui.update {
-                            it.copy(
-                                isLiveRecording = false,
-                                pendingLiveSaveFileName = "${base}_live_${stamp}.wav"
-                            )
-                        }
-                    } else {
-                        _ui.update {
-                            it.copy(
-                                isLiveRecording = false,
-                                liveRecordSeconds = 0.0,
-                                statusMessage = "Запись пуста (включите воспроизведение во время записи)"
-                            )
+                try {
+                    NativeAudioBridge.nativeStopLiveRecord()
+                    val frames = NativeAudioBridge.nativeGetLiveRecordFrames()
+                    val f = liveTempFile()
+                    withContext(Dispatchers.Main) {
+                        if (frames > 0 && f.exists()) {
+                            val base = _ui.value.track.fileName.substringBeforeLast('.').ifEmpty { "recording" }
+                            val stamp = (System.currentTimeMillis() / 1000L) % 10000L
+                            _ui.update {
+                                it.copy(
+                                    isLiveRecording = false,
+                                    pendingLiveSaveFileName = "${base}_live_${stamp}.wav"
+                                )
+                            }
+                        } else {
+                            f.delete()
+                            _ui.update {
+                                it.copy(
+                                    isLiveRecording = false,
+                                    liveRecordSeconds = 0.0,
+                                    statusMessage = "Запись пуста (включите воспроизведение во время записи)"
+                                )
+                            }
                         }
                     }
+                } finally {
+                    recordStopping = false
                 }
             }
         } else {
+            if (state.pendingLiveSaveFileName != null) return
             val f = liveTempFile()
             val err = NativeAudioBridge.nativeStartLiveRecord(f.absolutePath)
             if (err.isNotEmpty()) {
                 _ui.update { it.copy(statusMessage = "Ошибка записи: $err") }
             } else {
-                if (!_ui.value.isPlaying) {
+                if (!state.isPlaying) {
                     NativeAudioBridge.nativeSetPlaying(true)
                 }
                 _ui.update { it.copy(isLiveRecording = true, isPlaying = true, liveRecordSeconds = 0.0) }
@@ -428,7 +441,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ctx = getApplication<Application>()
         val cfg = _ui.value.exportSettings
         val track = _ui.value.track
-        if (!track.isLoaded) return
+        if (!track.isLoaded || _ui.value.isExporting || _ui.value.isLiveRecording || recordStopping) return
 
         _ui.update { it.copy(isExporting = true, exportProgress = 0f, statusMessage = null) }
 
@@ -441,16 +454,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         viewModelScope.launch(Dispatchers.IO) {
+            var tempNativeOut: File? = null
+            var tempEncodedOut: File? = null
             try {
                 val isCompressed = cfg.format.isLossy
                 val rawTargetSr = if (cfg.targetSampleRate > 0) cfg.targetSampleRate else track.sampleRate
-                val effectiveSr = if (cfg.format == ExportFormat.OGG_OPUS && rawTargetSr !in listOf(8000, 12000, 16000, 24000, 48000)) {
-                    48000
-                } else rawTargetSr
+                val effectiveSr = resolveExportSampleRate(cfg.format, rawTargetSr)
 
-                val tempNativeOut = File(ctx.cacheDir, if (isCompressed) "export_tmp.wav" else "export_tmp.${cfg.format.ext}")
+                val nativeFile = File(ctx.cacheDir, if (isCompressed) "export_tmp.wav" else "export_tmp.${cfg.format.ext}")
+                tempNativeOut = nativeFile
                 val err = NativeAudioBridge.nativeExport(
-                    tempNativeOut.absolutePath,
+                    nativeFile.absolutePath,
                     cfg.format.nativeContainerId,
                     if (effectiveSr == track.sampleRate) 0 else effectiveSr,
                     cfg.dither.id,
@@ -463,11 +477,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val finalFile = if (isCompressed) {
                     _ui.update { it.copy(exportProgress = 0.90f) }
                     val encoded = File(ctx.cacheDir, "export_tmp.${cfg.format.ext}")
+                    tempEncodedOut = encoded
                     AndroidCodecHelper.encodeWav16ToCompressed(
-                        tempNativeOut, encoded, cfg.format, effectiveSr, cfg.bitrateKbps
+                        nativeFile, encoded, cfg.format, effectiveSr, cfg.bitrateKbps
                     )
                     encoded
-                } else tempNativeOut
+                } else nativeFile
 
                 ctx.contentResolver.openOutputStream(destUri)?.use { out ->
                     finalFile.inputStream().use { inp -> inp.copyTo(out) }
@@ -482,6 +497,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } finally {
                 poller.cancel()
+                tempNativeOut?.delete()
+                tempEncodedOut?.delete()
             }
         }
     }
@@ -497,11 +514,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             tempo = d.tempoPercent / 100f,
             preserveFormants = d.preserveFormants,
             formantShift = d.formantSemitones,
-            transients = d.transients,
-            phase = d.phase,
             window = d.window,
             channelsMode = d.channelsMode,
-            detector = d.detector,
             ssMode = d.signalsmithMode,
             revMix = d.reverbMix,
             revRoom = d.reverbRoom,
@@ -510,10 +524,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             limiterEnabled = d.limiterEnabled,
             ceilingDb = d.limiterCeilingDb,
             bypass = d.bypass,
-            smear = d.smear,
             freqShiftHz = d.freqShiftHz,
-            drift = d.drift
+            pitchModMode = d.pitchModMode.id,
+            driftDepth = d.driftDepth,
+            driftSpeed = d.driftSpeed,
+            bandLowSt = d.bandLowSt,
+            bandMidSt = d.bandMidSt,
+            bandHighSt = d.bandHighSt
         )
+        val packed = FloatArray(6 * 5)
+        for (i in 0 until 6) {
+            val n = d.curveNodes.getOrElse(i) { defaultPitchCurveNodes()[i] }
+            val b = i * 5
+            packed[b + 0] = if (n.enabled) 1f else 0f
+            packed[b + 1] = n.type.id.toFloat()
+            packed[b + 2] = n.freqHz
+            packed[b + 3] = n.gainSt
+            packed[b + 4] = n.q
+        }
+        NativeAudioBridge.nativeUpdatePitchCurve(packed)
     }
 
     private fun persistUserPresets(list: List<UserPreset>) {
@@ -528,11 +557,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("link", s.linkPitchTempo)
                 put("preserveFormants", s.preserveFormants)
                 put("formant", s.formantSemitones.toDouble())
-                put("transients", s.transients)
-                put("phase", s.phase)
                 put("window", s.window)
                 put("channelsMode", s.channelsMode)
-                put("detector", s.detector)
                 put("ssMode", s.signalsmithMode)
                 put("revMix", s.reverbMix.toDouble())
                 put("revRoom", s.reverbRoom.toDouble())
@@ -540,9 +566,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("gainDb", s.gainDb.toDouble())
                 put("limiter", s.limiterEnabled)
                 put("ceilingDb", s.limiterCeilingDb.toDouble())
-                put("smear", s.smear.toDouble())
                 put("freqShiftHz", s.freqShiftHz.toDouble())
-                put("drift", s.drift.toDouble())
+                put("pitchModMode", s.pitchModMode.id)
+                put("driftDepth", s.driftDepth.toDouble())
+                put("driftSpeed", s.driftSpeed.toDouble())
+                put("bandLowSt", s.bandLowSt.toDouble())
+                put("bandMidSt", s.bandMidSt.toDouble())
+                put("bandHighSt", s.bandHighSt.toDouble())
+                val cArr = JSONArray()
+                s.curveNodes.forEach { n ->
+                    cArr.put(JSONObject().apply {
+                        put("en", n.enabled)
+                        put("t", n.type.id)
+                        put("f", n.freqHz.toDouble())
+                        put("g", n.gainSt.toDouble())
+                        put("q", n.q.toDouble())
+                    })
+                }
+                put("curveNodes", cArr)
             })
         }
         prefs.edit().putString("user_presets_v1", arr.toString()).apply()
@@ -557,6 +598,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val o = arr.getJSONObject(i)
                     val engId = o.optInt("engine", 0)
                     val eng = AudioEngineType.entries.firstOrNull { it.id == engId } ?: AudioEngineType.RUBBERBAND_R3
+                    val legacyDrift = o.optDouble("drift", 0.0).toFloat()
+                    val modMode = if (o.has("pitchModMode")) {
+                        val mId = o.optInt("pitchModMode", 0)
+                        if (mId == 2 && o.has("curveNodes") && !o.has("bandLowSt")) {
+                            PitchModMode.CURVE
+                        } else {
+                            PitchModMode.entries.firstOrNull { it.id == mId } ?: PitchModMode.OFF
+                        }
+                    } else if (legacyDrift > 0.01f) {
+                        PitchModMode.RANDOM
+                    } else {
+                        PitchModMode.OFF
+                    }
+                    val driftDepth = if (o.has("driftDepth")) {
+                        o.optDouble("driftDepth", 0.6).toFloat().coerceIn(0f, 2f)
+                    } else if (legacyDrift > 0.01f) {
+                        (legacyDrift * 0.6f).coerceIn(0f, 2f)
+                    } else 0.6f
+
                     add(
                         UserPreset(
                             name = o.getString("name"),
@@ -567,11 +627,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 linkPitchTempo = o.optBoolean("link", false),
                                 preserveFormants = o.optBoolean("preserveFormants", false),
                                 formantSemitones = o.optDouble("formant", 0.0).toFloat(),
-                                transients = o.optInt("transients", 0),
-                                phase = o.optInt("phase", 0),
                                 window = o.optInt("window", 0),
                                 channelsMode = o.optInt("channelsMode", 0),
-                                detector = o.optInt("detector", 0),
                                 signalsmithMode = o.optInt("ssMode", 0),
                                 reverbMix = o.optDouble("revMix", 0.0).toFloat(),
                                 reverbRoom = o.optDouble("revRoom", 0.65).toFloat(),
@@ -579,9 +636,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 gainDb = o.optDouble("gainDb", 0.0).toFloat(),
                                 limiterEnabled = o.optBoolean("limiter", true),
                                 limiterCeilingDb = o.optDouble("ceilingDb", -0.3).toFloat(),
-                                smear = o.optDouble("smear", 0.0).toFloat(),
                                 freqShiftHz = o.optDouble("freqShiftHz", 0.0).toFloat(),
-                                drift = o.optDouble("drift", 0.0).toFloat()
+                                pitchModMode = modMode,
+                                driftDepth = driftDepth,
+                                driftSpeed = o.optDouble("driftSpeed", 0.45).toFloat().coerceIn(0f, 1f),
+                                bandLowSt = o.optDouble("bandLowSt", 0.0).toFloat().coerceIn(-12f, 12f),
+                                bandMidSt = o.optDouble("bandMidSt", 0.0).toFloat().coerceIn(-12f, 12f),
+                                bandHighSt = o.optDouble("bandHighSt", 0.0).toFloat().coerceIn(-12f, 12f),
+                                curveNodes = parseCurveNodes(o.optJSONArray("curveNodes"))
                             )
                         )
                     )
@@ -589,6 +651,25 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    private fun parseCurveNodes(arr: JSONArray?): List<PitchCurveNode> {
+        val defaults = defaultPitchCurveNodes()
+        if (arr == null || arr.length() == 0) return defaults
+        return List(6) { i ->
+            if (i < arr.length()) {
+                val n = arr.optJSONObject(i) ?: return@List defaults[i]
+                val tid = n.optInt("t", defaults[i].type.id)
+                val typ = CurveFilterType.entries.firstOrNull { it.id == tid } ?: defaults[i].type
+                PitchCurveNode(
+                    enabled = n.optBoolean("en", true),
+                    type = typ,
+                    freqHz = n.optDouble("f", defaults[i].freqHz.toDouble()).toFloat().coerceIn(20f, 20000f),
+                    gainSt = n.optDouble("g", 0.0).toFloat().coerceIn(-12f, 12f),
+                    q = n.optDouble("q", 0.71).toFloat().coerceIn(0.15f, 8.0f)
+                )
+            } else defaults[i]
         }
     }
 

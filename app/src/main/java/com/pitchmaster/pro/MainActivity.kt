@@ -8,7 +8,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -24,9 +27,19 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -35,6 +48,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlin.math.abs
 import kotlin.math.cbrt
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sign
 
 private val BgDark = Color(0xFF0B1020)
@@ -74,7 +92,8 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     var showExportSheet by remember { mutableStateOf(false) }
     var showExpert by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
-    var editField by remember { mutableStateOf<String?>(null) } // "pitch", "tempo", "freq"
+    var editField by remember { mutableStateOf<String?>(null) }
+    var selectedCurveNode by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(ui.statusMessage) {
         ui.statusMessage?.let {
@@ -88,7 +107,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument(ui.exportSettings.format.mime)
+        ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
         uri?.let { vm.startExport(it) }
     }
@@ -121,17 +140,22 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     IconButton(onClick = { showSavePresetDialog = true }) {
                         Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Запомнить пресет", tint = TextMuted)
                     }
-                    IconButton(onClick = { openLauncher.launch(arrayOf("audio/*")) }) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = "Открыть", tint = Accent)
-                    }
+                    val canOpen = !ui.isExporting && !ui.isLoading && !ui.isLiveRecording
                     IconButton(
-                        enabled = ui.track.isLoaded && !ui.isExporting,
+                        enabled = canOpen,
+                        onClick = { openLauncher.launch(arrayOf("audio/*")) }
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = "Открыть", tint = if (canOpen) Accent else TextMuted)
+                    }
+                    val canExport = ui.track.isLoaded && !ui.isExporting && !ui.isLiveRecording
+                    IconButton(
+                        enabled = canExport,
                         onClick = { showExportSheet = true }
                     ) {
                         Icon(
                             Icons.Rounded.Download,
                             contentDescription = "Экспорт",
-                            tint = if (ui.track.isLoaded) AccentGreen else TextMuted
+                            tint = if (canExport) AccentGreen else TextMuted
                         )
                     }
                 }
@@ -205,6 +229,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
 
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             FilledIconButton(
+                                enabled = !ui.isExporting && !ui.isLoading,
                                 onClick = { vm.togglePlay() },
                                 modifier = Modifier.size(48.dp)
                             ) {
@@ -212,6 +237,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                             }
 
                             FilledIconButton(
+                                enabled = !ui.isExporting && !ui.isLoading,
                                 onClick = { vm.toggleLiveRecord() },
                                 colors = IconButtonDefaults.filledIconButtonColors(
                                     containerColor = if (ui.isLiveRecording) AccentRed else BgDark,
@@ -258,7 +284,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
             // Built-in presets
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PresetChip("Сброс") { vm.applyPreset("reset") }
-                PresetChip("Глубокий фон") { vm.applyPreset("deep_blur") }
                 PresetChip("Сдвиг +1,8 Гц") { vm.applyPreset("detune_hz") }
                 PresetChip("Slowed + Reverb") { vm.applyPreset("slowed") }
                 PresetChip("432 Hz") { vm.applyPreset("432hz") }
@@ -295,10 +320,10 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 dsp = ui.dsp,
                 vm = vm,
                 showExpert = showExpert,
+                selectedCurveNode = selectedCurveNode,
+                onSelectCurveNode = { selectedCurveNode = it },
                 onToggleExpert = { showExpert = !showExpert },
-                onEditPitch = { editField = "pitch" },
-                onEditTempo = { editField = "tempo" },
-                onEditFreq = { editField = "freq" }
+                onEditField = { editField = it }
             )
 
             if (ui.isExporting) {
@@ -316,42 +341,81 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
 
     // Numeric input dialog
     editField?.let { field ->
-        var text by remember {
+        val nodeIdx = field.substringAfter('_', "").toIntOrNull()?.coerceIn(0, 5)
+        val node = nodeIdx?.let { ui.dsp.curveNodes.getOrNull(it) }
+        var text by remember(field) {
             mutableStateOf(
-                when (field) {
-                    "pitch" -> String.format("%.2f", ui.dsp.pitchSemitones)
-                    "tempo" -> String.format("%.1f", ui.dsp.tempoPercent)
-                    else -> formatHzValue(ui.dsp.freqShiftHz, withUnit = false)
+                when {
+                    field == "pitch" -> String.format("%.2f", ui.dsp.pitchSemitones)
+                    field == "tempo" -> String.format("%.1f", ui.dsp.tempoPercent)
+                    field == "freq" -> formatHzValue(ui.dsp.freqShiftHz, withUnit = false)
+                    field == "bandLow" -> String.format("%.1f", ui.dsp.bandLowSt)
+                    field == "bandMid" -> String.format("%.1f", ui.dsp.bandMidSt)
+                    field == "bandHigh" -> String.format("%.1f", ui.dsp.bandHighSt)
+                    field.startsWith("cf_") && node != null -> node.freqHz.roundToInt().toString()
+                    field.startsWith("cg_") && node != null -> String.format("%.1f", node.gainSt)
+                    field.startsWith("cq_") && node != null -> String.format("%.2f", node.q)
+                    else -> ""
                 }
             )
         }
+        val title = when {
+            field == "pitch" -> "Тональность (−24..+24 ст)"
+            field == "tempo" -> "Темп (25..300%)"
+            field == "freq" -> "Сдвиг частот (−60..+60 Гц)"
+            field == "bandLow" -> "Низ < 300 Гц (−12..+12 ст)"
+            field == "bandMid" -> "Середина 300–3к Гц (−12..+12 ст)"
+            field == "bandHigh" -> "Верх > 3 кГц (−12..+12 ст)"
+            field.startsWith("cf_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: частота (20..20000 Гц)"
+            field.startsWith("cg_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: сдвиг (−12..+12 ст)"
+            field.startsWith("cq_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: ширина Q (0.15..8.0)"
+            else -> ""
+        }
+        val allowNegative = field == "pitch" || field == "freq" ||
+            field == "bandLow" || field == "bandMid" || field == "bandHigh" ||
+            field.startsWith("cg_")
         AlertDialog(
             onDismissRequest = { editField = null },
-            title = {
-                Text(
-                    when (field) {
-                        "pitch" -> "Тональность (−24..+24 ст)"
-                        "tempo" -> "Темп (25..300%)"
-                        else -> "Сдвиг частот (−60..+60 Гц)"
-                    }
-                )
-            },
+            title = { Text(title) },
             text = {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    trailingIcon = if (allowNegative) {
+                        {
+                            TextButton(
+                                onClick = {
+                                    val t = text.trim().replace('−', '-')
+                                    text = when {
+                                        t.startsWith("-") -> t.drop(1)
+                                        t.startsWith("+") -> "-" + t.drop(1)
+                                        else -> "-$t"
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp)
+                            ) {
+                                Text("±", fontWeight = FontWeight.Bold, fontSize = 18.sp, color = Accent)
+                            }
+                        }
+                    } else null
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val v = text.replace(',', '.').toFloatOrNull()
+                    val v = text.trim().replace('−', '-').replace(',', '.').toFloatOrNull()
                     if (v != null) {
-                        when (field) {
-                            "pitch" -> vm.setPitch(v)
-                            "tempo" -> vm.setTempo(v)
-                            else -> vm.updateDsp { it.copy(freqShiftHz = v.coerceIn(-60f, 60f)) }
+                        when {
+                            field == "pitch" -> vm.setPitch(v)
+                            field == "tempo" -> vm.setTempo(v)
+                            field == "freq" -> vm.updateDsp { it.copy(freqShiftHz = v.coerceIn(-60f, 60f)) }
+                            field == "bandLow" -> vm.updateDsp { it.copy(bandLowSt = v.coerceIn(-12f, 12f)) }
+                            field == "bandMid" -> vm.updateDsp { it.copy(bandMidSt = v.coerceIn(-12f, 12f)) }
+                            field == "bandHigh" -> vm.updateDsp { it.copy(bandHighSt = v.coerceIn(-12f, 12f)) }
+                            field.startsWith("cf_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(freqHz = v) }
+                            field.startsWith("cg_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(gainSt = v) }
+                            field.startsWith("cq_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(q = v) }
                         }
                     }
                     editField = null
@@ -408,16 +472,16 @@ private fun ProScreenContent(
     dsp: DspState,
     vm: MainViewModel,
     showExpert: Boolean,
+    selectedCurveNode: Int,
+    onSelectCurveNode: (Int) -> Unit,
     onToggleExpert: () -> Unit,
-    onEditPitch: () -> Unit,
-    onEditTempo: () -> Unit,
-    onEditFreq: () -> Unit
+    onEditField: (String) -> Unit
 ) {
     // Pitch & Tempo Card
     CardBox {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Тональность (полутоны)", fontWeight = FontWeight.Medium)
-            ValuePill(String.format("%+.2f ст", dsp.pitchSemitones), onEditPitch)
+            ValuePill(String.format("%+.2f ст", dsp.pitchSemitones), { onEditField("pitch") })
         }
         Slider(
             value = dsp.pitchSemitones,
@@ -445,7 +509,7 @@ private fun ProScreenContent(
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("Темп", fontWeight = FontWeight.Medium)
-            ValuePill(String.format("%.1f%%", dsp.tempoPercent), onEditTempo)
+            ValuePill(String.format("%.1f%%", dsp.tempoPercent), { onEditField("tempo") })
         }
         Slider(
             value = dsp.tempoPercent,
@@ -469,12 +533,7 @@ private fun ProScreenContent(
             AudioEngineType.entries.forEach { eng ->
                 FilterChip(
                     selected = dsp.engine == eng,
-                    onClick = {
-                        if (eng == AudioEngineType.TAPE_SINC) {
-                            vm.toggleLink(true)
-                        }
-                        vm.updateDsp { it.copy(engine = eng) }
-                    },
+                    onClick = { vm.selectEngine(eng) },
                     label = { Text(eng.label, fontSize = 12.sp) }
                 )
             }
@@ -506,25 +565,11 @@ private fun ProScreenContent(
                         vm.updateDsp { it.copy(signalsmithMode = v) }
                     }
                 } else {
-                    if (dsp.engine == AudioEngineType.RUBBERBAND_R3) {
-                        Text("В режиме R3 атаки/фаза/детектор управляются автоматически.", fontSize = 11.sp, color = TextMuted)
-                    }
                     OptionRow("Окно", listOf("Standard", "Short", "Long"), dsp.window) { v ->
                         vm.updateDsp { it.copy(window = v) }
                     }
                     OptionRow("Стерео", listOf("Together", "Apart"), dsp.channelsMode) { v ->
                         vm.updateDsp { it.copy(channelsMode = v) }
-                    }
-                    if (dsp.engine == AudioEngineType.RUBBERBAND_R2) {
-                        OptionRow("Атаки", listOf("Crisp", "Mixed", "Smooth"), dsp.transients) { v ->
-                            vm.updateDsp { it.copy(transients = v) }
-                        }
-                        OptionRow("Фаза", listOf("Laminar", "Independent"), dsp.phase) { v ->
-                            vm.updateDsp { it.copy(phase = v) }
-                        }
-                        OptionRow("Детектор", listOf("Compound", "Percussive", "Soft"), dsp.detector) { v ->
-                            vm.updateDsp { it.copy(detector = v) }
-                        }
                     }
                 }
             }
@@ -535,33 +580,104 @@ private fun ProScreenContent(
     CardBox {
         Text("Эффекты и выход", fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
-        EffectSlider(
-            title = "Размытие",
-            desc = "Смягчает атаки, приглушает верха и добавляет длинный стерео-хвост (реверберация).",
-            valueText = "${(dsp.smear * 100).toInt()}%",
-            value = dsp.smear,
-            range = 0f..1f,
-            onChange = { v -> vm.updateDsp { it.copy(smear = v) } },
-            onReset = { vm.updateDsp { it.copy(smear = 0f) } }
+        Text("Модуляция тона", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+        Text(
+            "Случайное плавание высоты во времени, 3 полосы частот или параметрическая кривая.",
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
         )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            PitchModMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = dsp.pitchModMode == mode,
+                    onClick = { vm.updateDsp { it.copy(pitchModMode = mode) } },
+                    label = { Text(mode.label, fontSize = 12.sp) }
+                )
+            }
+        }
+        when (dsp.pitchModMode) {
+            PitchModMode.RANDOM -> {
+                EffectSlider(
+                    title = "Глубина отклонения",
+                    desc = "Максимальный случайный сдвиг тона от текущей настройки.",
+                    valueText = String.format("±%.2f ст", dsp.driftDepth),
+                    value = dsp.driftDepth,
+                    range = 0f..2f,
+                    onChange = { v -> vm.updateDsp { it.copy(driftDepth = v) } },
+                    onReset = { vm.updateDsp { it.copy(driftDepth = 0.6f) } },
+                    showReset = abs(dsp.driftDepth - 0.6f) > 0.01f
+                )
+                val periodSec = 10.0 * 0.12.pow(dsp.driftSpeed.toDouble())
+                EffectSlider(
+                    title = "Скорость",
+                    desc = "Средний интервал перехода к новому случайному значению.",
+                    valueText = String.format("%.1f с", periodSec),
+                    value = dsp.driftSpeed,
+                    range = 0f..1f,
+                    onChange = { v -> vm.updateDsp { it.copy(driftSpeed = v) } },
+                    onReset = { vm.updateDsp { it.copy(driftSpeed = 0.45f) } },
+                    showReset = abs(dsp.driftSpeed - 0.45f) > 0.01f
+                )
+            }
+            PitchModMode.MULTIBAND -> {
+                EffectSlider(
+                    title = "Низ (< 300 Гц)",
+                    desc = "Сдвиг низких частот в полутонах.",
+                    valueText = String.format("%+.1f ст", dsp.bandLowSt),
+                    onValueClick = { onEditField("bandLow") },
+                    value = dsp.bandLowSt,
+                    range = -12f..12f,
+                    onChange = { v -> vm.updateDsp { it.copy(bandLowSt = v) } },
+                    onReset = { vm.updateDsp { it.copy(bandLowSt = 0f) } }
+                )
+                EffectSlider(
+                    title = "Середина (300 Гц – 3 кГц)",
+                    desc = "Сдвиг средних частот в полутонах.",
+                    valueText = String.format("%+.1f ст", dsp.bandMidSt),
+                    onValueClick = { onEditField("bandMid") },
+                    value = dsp.bandMidSt,
+                    range = -12f..12f,
+                    onChange = { v -> vm.updateDsp { it.copy(bandMidSt = v) } },
+                    onReset = { vm.updateDsp { it.copy(bandMidSt = 0f) } }
+                )
+                EffectSlider(
+                    title = "Верх (> 3 кГц)",
+                    desc = "Сдвиг высоких частот в полутонах.",
+                    valueText = String.format("%+.1f ст", dsp.bandHighSt),
+                    onValueClick = { onEditField("bandHigh") },
+                    value = dsp.bandHighSt,
+                    range = -12f..12f,
+                    onChange = { v -> vm.updateDsp { it.copy(bandHighSt = v) } },
+                    onReset = { vm.updateDsp { it.copy(bandHighSt = 0f) } }
+                )
+            }
+            PitchModMode.CURVE -> {
+                PitchCurveEditor(
+                    nodes = dsp.curveNodes,
+                    selectedIndex = selectedCurveNode,
+                    onSelect = onSelectCurveNode,
+                    onNodeChange = { idx, fn -> vm.updateCurveNode(idx, fn) },
+                    onEditField = onEditField,
+                    onResetAll = { vm.resetPitchCurve() }
+                )
+            }
+            PitchModMode.OFF -> Unit
+        }
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
         EffectSlider(
             title = "Сдвиг частот (Гц)",
             desc = "Прибавляет или вычитает одинаковое число герц ко всем частотам (в отличие от тональности).",
             valueText = formatHzValue(dsp.freqShiftHz, withUnit = true),
-            onValueClick = onEditFreq,
+            onValueClick = { onEditField("freq") },
             value = hzToSlider(dsp.freqShiftHz),
             range = -1f..1f,
             onChange = { u -> vm.updateDsp { it.copy(freqShiftHz = sliderToHz(u)) } },
             onReset = { vm.updateDsp { it.copy(freqShiftHz = 0f) } }
-        )
-        EffectSlider(
-            title = "Авто-дрейф",
-            desc = "Плавное неповторяющееся отклонение тона (до ±0,25 ст) и стереобаланса во времени.",
-            valueText = "${(dsp.drift * 100).toInt()}%",
-            value = dsp.drift,
-            range = 0f..1f,
-            onChange = { v -> vm.updateDsp { it.copy(drift = v) } },
-            onReset = { vm.updateDsp { it.copy(drift = 0f) } }
         )
         HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
         LabeledSlider("Стерео-реверберация (Mix)", dsp.reverbMix, 0f..1f, "${(dsp.reverbMix * 100).toInt()}%") { v ->
@@ -587,6 +703,408 @@ private fun ProScreenContent(
     }
 }
 
+
+private val CurveNodeColors = listOf(
+    Color(0xFFEA580C), // 1 orange-red
+    Color(0xFFF59E0B), // 2 amber
+    Color(0xFF14B8A6), // 3 teal
+    Color(0xFF22C55E), // 4 green
+    Color(0xFF06B6D4), // 5 cyan
+    Color(0xFF3B82F6)  // 6 blue
+)
+
+private val GraphBg = Color(0xFF080D16)
+private val GraphGrid = Color(0xFF1E293B)
+private val CurvePosFill = Color(0x55F59E0B)
+private val CurvePosStroke = Color(0xFFFBBF24)
+private val CurveNegFill = Color(0x550EA5E9)
+private val CurveNegStroke = Color(0xFF38BDF8)
+
+private val kLogFMin = ln(20.0)
+private val kLogFMax = ln(20000.0)
+private val kLogQMin = ln(0.15)
+private val kLogQMax = ln(8.0)
+
+private fun freqToXFrac(freqHz: Double): Float =
+    ((ln(freqHz.coerceIn(20.0, 20000.0)) - kLogFMin) / (kLogFMax - kLogFMin)).toFloat()
+
+private fun xFracToFreq(frac: Float): Float =
+    exp(kLogFMin + frac.coerceIn(0f, 1f) * (kLogFMax - kLogFMin)).toFloat()
+
+private fun stToYFrac(st: Double): Float =
+    (0.5 - st.coerceIn(-12.0, 12.0) / 24.0).toFloat()
+
+private fun yFracToSt(frac: Float): Float =
+    ((0.5f - frac.coerceIn(0f, 1f)) * 24f).coerceIn(-12f, 12f)
+
+private fun formatCurveFreq(hz: Float): String {
+    val r = hz.roundToInt()
+    return if (r >= 1000) String.format("%.1fk", r / 1000f) else "$r"
+}
+
+@Composable
+private fun PitchCurveEditor(
+    nodes: List<PitchCurveNode>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    onNodeChange: (Int, (PitchCurveNode) -> PitchCurveNode) -> Unit,
+    onEditField: (String) -> Unit,
+    onResetAll: () -> Unit
+) {
+    val latestNodes by rememberUpdatedState(nodes)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+    val latestOnNodeChange by rememberUpdatedState(onNodeChange)
+    val density = LocalDensity.current
+    val grabRadiusPx = with(density) { 40.dp.toPx() }
+    val tapRadiusPx = with(density) { 64.dp.toPx() }
+    val padLeft = with(density) { 8.dp.toPx() }
+    val padRight = with(density) { 26.dp.toPx() }
+    val padTop = with(density) { 10.dp.toPx() }
+    val padBottom = with(density) { 20.dp.toPx() }
+    val nodeRadiusPx = with(density) { 10.dp.toPx() }
+    val selRadiusPx = with(density) { 12.dp.toPx() }
+
+    val labelPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = TextMuted.toArgb()
+            textSize = with(density) { 9.sp.toPx() }
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+    val yLabelPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = TextMuted.toArgb()
+            textSize = with(density) { 9.sp.toPx() }
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+    }
+    val numPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = android.graphics.Color.WHITE
+            textSize = with(density) { 10.sp.toPx() }
+            isFakeBoldText = true
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    // Interactive Toneboosters-style graph
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(210.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(GraphBg)
+            .border(1.dp, GraphGrid, RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val plotW = (size.width - padLeft - padRight).coerceAtLeast(1f)
+                    val plotH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+                    val cur = latestNodes
+                    var bestIdx = -1
+                    var bestDist = Float.MAX_VALUE
+                    cur.forEachIndexed { idx, n ->
+                        val nx = padLeft + freqToXFrac(n.freqHz.toDouble()) * plotW
+                        val ny = padTop + stToYFrac(n.gainSt.toDouble()) * plotH
+                        val d = hypot(down.position.x - nx, down.position.y - ny)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestIdx = idx
+                        }
+                    }
+
+                    if (bestIdx >= 0 && bestDist <= grabRadiusPx) {
+                        down.consume()
+                        latestOnSelect(bestIdx)
+                        val dragId = down.id
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == dragId } ?: break
+                            if (!change.pressed) break
+                            if (change.positionChanged()) {
+                                change.consume()
+                                val fx = ((change.position.x - padLeft) / plotW).coerceIn(0f, 1f)
+                                val fy = ((change.position.y - padTop) / plotH).coerceIn(0f, 1f)
+                                val newF = xFracToFreq(fx)
+                                var newG = yFracToSt(fy)
+                                if (abs(newG) < 0.25f) newG = 0f
+                                latestOnNodeChange(bestIdx) { it.copy(freqHz = newF, gainSt = newG, enabled = true) }
+                            }
+                        }
+                    } else if (bestIdx >= 0 && bestDist <= tapRadiusPx) {
+                        val up = awaitPointerEvent()
+                        val ch = up.changes.firstOrNull { it.id == down.id }
+                        if (ch != null && !ch.pressed && hypot(ch.position.x - down.position.x, ch.position.y - down.position.y) < 16f) {
+                            latestOnSelect(bestIdx)
+                        }
+                    }
+                }
+            }
+    ) {
+        val plotW = (size.width - padLeft - padRight).coerceAtLeast(1f)
+        val plotH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+        val zeroY = padTop + plotH * 0.5f
+
+        // Vertical frequency grid (log scale)
+        val vFreqs = listOf(31 to "31", 63 to "63", 125 to "125", 250 to "250", 500 to "500", 1000 to "1k", 2000 to "2k", 4000 to "4k", 8000 to "8k", 16000 to "16k")
+        vFreqs.forEach { (hz, lbl) ->
+            val x = padLeft + freqToXFrac(hz.toDouble()) * plotW
+            drawLine(GraphGrid, Offset(x, padTop), Offset(x, padTop + plotH), strokeWidth = 1f)
+            drawContext.canvas.nativeCanvas.drawText(lbl, x, size.height - 5f, labelPaint)
+        }
+
+        // Horizontal semitone grid
+        val hSteps = listOf(12 to "+12", 6 to "+6", 0 to "0", -6 to "−6", -12 to "−12")
+        hSteps.forEach { (st, lbl) ->
+            val y = padTop + stToYFrac(st.toDouble()) * plotH
+            drawLine(
+                color = if (st == 0) TextMuted.copy(alpha = 0.55f) else GraphGrid,
+                start = Offset(padLeft, y),
+                end = Offset(padLeft + plotW, y),
+                strokeWidth = if (st == 0) 1.5f else 1f
+            )
+            drawContext.canvas.nativeCanvas.drawText(lbl, size.width - 3f, y + 3f, yLabelPaint)
+        }
+
+        // Sample combined curve + selected individual curve
+        val samples = 140
+        val linePath = Path()
+        val fillPath = Path()
+        val selNode = nodes.getOrNull(selectedIndex)
+        val selPath = Path()
+        val hasSelCurve = selNode != null && selNode.enabled && abs(selNode.gainSt) > 0.01f
+
+        for (i in 0..samples) {
+            val frac = i.toFloat() / samples
+            val hz = xFracToFreq(frac).toDouble()
+            val x = padLeft + frac * plotW
+            val st = evalPitchCurve(hz, nodes).coerceIn(-12.0, 12.0)
+            val y = padTop + stToYFrac(st) * plotH
+            if (i == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, zeroY)
+                fillPath.lineTo(x, y)
+            } else {
+                linePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+            if (hasSelCurve && selNode != null) {
+                val sst = evalSingleCurveNode(hz, selNode).coerceIn(-12.0, 12.0)
+                val sy = padTop + stToYFrac(sst) * plotH
+                if (i == 0) selPath.moveTo(x, sy) else selPath.lineTo(x, sy)
+            }
+        }
+        fillPath.lineTo(padLeft + plotW, zeroY)
+        fillPath.close()
+
+        // Amber fill/stroke above 0, cyan-blue below 0
+        clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = zeroY) {
+            drawPath(fillPath, CurvePosFill)
+            drawPath(linePath, CurvePosStroke, style = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        clipRect(left = padLeft, top = zeroY, right = padLeft + plotW, bottom = padTop + plotH) {
+            drawPath(fillPath, CurveNegFill)
+            drawPath(linePath, CurveNegStroke, style = Stroke(width = 2.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+
+        if (hasSelCurve) {
+            clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = padTop + plotH) {
+                drawPath(selPath, Color.White.copy(alpha = 0.28f), style = Stroke(width = 1.4f))
+            }
+        }
+
+        // Draw numbered nodes
+        nodes.forEachIndexed { idx, n ->
+            val nx = padLeft + freqToXFrac(n.freqHz.toDouble()) * plotW
+            val ny = padTop + stToYFrac(n.gainSt.toDouble()) * plotH
+            val isSel = idx == selectedIndex
+            val col = CurveNodeColors[idx % CurveNodeColors.size]
+            val r = if (isSel) selRadiusPx else nodeRadiusPx
+
+            if (isSel) {
+                drawCircle(Color.White, radius = r + 2.5f, center = Offset(nx, ny))
+            }
+            drawCircle(
+                color = if (n.enabled) col else GraphBg,
+                radius = r,
+                center = Offset(nx, ny)
+            )
+            if (!n.enabled) {
+                drawCircle(col.copy(alpha = 0.5f), radius = r, center = Offset(nx, ny), style = Stroke(width = 1.8f))
+            }
+            numPaint.alpha = if (n.enabled) 255 else 130
+            drawContext.canvas.nativeCanvas.drawText("${idx + 1}", nx, ny + numPaint.textSize * 0.35f, numPaint)
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    if (nodes.isEmpty()) return
+
+    // Selected-node quick inspector (Toneboosters-style) + Q slider
+    val selIdx = selectedIndex.coerceIn(0, nodes.size - 1)
+    val sel = nodes[selIdx]
+    val selCol = CurveNodeColors[selIdx % CurveNodeColors.size]
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(BgDark)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(selCol))
+                Text("Точка 0${selIdx + 1}", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                SmallChip(sel.type.label, false) {
+                    onNodeChange(selIdx) { it.copy(type = it.type.next()) }
+                }
+            }
+            Text(
+                "Сбросить всё",
+                fontSize = 11.sp,
+                color = AccentWarn,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { onResetAll() }
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+            )
+        }
+        val qFrac = ((ln(sel.q.toDouble().coerceIn(0.15, 8.0)) - kLogQMin) / (kLogQMax - kLogQMin)).toFloat()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Q (ширина)", fontSize = 11.sp, color = TextMuted)
+            Slider(
+                value = qFrac,
+                onValueChange = { u ->
+                    val newQ = exp(kLogQMin + u.coerceIn(0f, 1f) * (kLogQMax - kLogQMin)).toFloat()
+                    onNodeChange(selIdx) { it.copy(q = newQ) }
+                },
+                modifier = Modifier.weight(1f).height(28.dp)
+            )
+            ValuePill(String.format("%.2f", sel.q)) { onEditField("cq_$selIdx") }
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    // Compact 6-row table (01..06) like Toneboosters
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("#", fontSize = 10.sp, color = TextMuted, modifier = Modifier.width(24.dp))
+            Text("Вкл", fontSize = 10.sp, color = TextMuted, modifier = Modifier.width(42.dp))
+            Text("Тип", fontSize = 10.sp, color = TextMuted, modifier = Modifier.weight(1.2f))
+            Text("Гц", fontSize = 10.sp, color = TextMuted, modifier = Modifier.width(52.dp))
+            Text("Сдвиг", fontSize = 10.sp, color = TextMuted, modifier = Modifier.width(50.dp))
+            Text("Q", fontSize = 10.sp, color = TextMuted, modifier = Modifier.width(38.dp))
+        }
+        nodes.forEachIndexed { idx, n ->
+            val isSel = idx == selIdx
+            val col = CurveNodeColors[idx % CurveNodeColors.size]
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (isSel) BgDark else Color.Transparent)
+                    .border(
+                        width = if (isSel) 1.dp else 0.dp,
+                        color = if (isSel) col.copy(alpha = 0.6f) else Color.Transparent,
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    .clickable { onSelect(idx) }
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "0${idx + 1}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = col,
+                    modifier = Modifier.width(24.dp)
+                )
+                Box(Modifier.width(42.dp).height(30.dp), contentAlignment = Alignment.Center) {
+                    Switch(
+                        checked = n.enabled,
+                        onCheckedChange = { en -> onNodeChange(idx) { it.copy(enabled = en) } },
+                        modifier = Modifier.scale(0.66f)
+                    )
+                }
+                Text(
+                    n.type.label,
+                    fontSize = 11.sp,
+                    color = if (n.enabled) Color.White else TextMuted,
+                    modifier = Modifier
+                        .weight(1.2f)
+                        .clickable {
+                            onSelect(idx)
+                            onNodeChange(idx) { it.copy(type = it.type.next()) }
+                        }
+                        .padding(vertical = 4.dp)
+                )
+                Text(
+                    formatCurveFreq(n.freqHz),
+                    fontSize = 11.sp,
+                    color = if (n.enabled) Accent else TextMuted,
+                    modifier = Modifier
+                        .width(52.dp)
+                        .clickable {
+                            onSelect(idx)
+                            onEditField("cf_$idx")
+                        }
+                        .padding(vertical = 4.dp)
+                )
+                val gCol = when {
+                    !n.enabled -> TextMuted
+                    n.gainSt > 0.05f -> CurvePosStroke
+                    n.gainSt < -0.05f -> CurveNegStroke
+                    else -> Color.White
+                }
+                Text(
+                    String.format("%+.1f", n.gainSt),
+                    fontSize = 11.sp,
+                    color = gCol,
+                    fontWeight = if (abs(n.gainSt) > 0.05f) FontWeight.SemiBold else FontWeight.Normal,
+                    modifier = Modifier
+                        .width(50.dp)
+                        .clickable {
+                            onSelect(idx)
+                            onEditField("cg_$idx")
+                        }
+                        .padding(vertical = 4.dp)
+                )
+                Text(
+                    String.format("%.2f", n.q),
+                    fontSize = 11.sp,
+                    color = if (n.enabled) TextMuted else TextMuted.copy(alpha = 0.5f),
+                    modifier = Modifier
+                        .width(38.dp)
+                        .clickable {
+                            onSelect(idx)
+                            onEditField("cq_$idx")
+                        }
+                        .padding(vertical = 4.dp)
+                )
+            }
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "Тяните точки на графике (влево/вправо — частота, вверх/вниз — полутона) или нажмите на значение в таблице.",
+        fontSize = 10.sp,
+        color = TextMuted,
+        lineHeight = 14.sp
+    )
+}
+
 @Composable
 private fun EffectSlider(
     title: String,
@@ -596,13 +1114,14 @@ private fun EffectSlider(
     range: ClosedFloatingPointRange<Float>,
     onChange: (Float) -> Unit,
     onReset: () -> Unit,
-    onValueClick: (() -> Unit)? = null
+    onValueClick: (() -> Unit)? = null,
+    showReset: Boolean = abs(value) > 0.005f
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(title, fontWeight = FontWeight.Medium, fontSize = 13.sp)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             ValuePill(valueText, onValueClick ?: onReset)
-            if (abs(value) > 0.005f) {
+            if (showReset) {
                 Text(
                     "↺",
                     color = TextMuted,

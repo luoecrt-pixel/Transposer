@@ -16,77 +16,92 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 object AndroidCodecHelper {
+    private const val MAX_WAV_DATA_BYTES = 0xFFFFF000L
+
     data class DecodedInfo(val wavFile: File, val codecLabel: String, val isLossy: Boolean)
 
-    // Decodes any Android-supported audio (M4A/AAC/OGG/OPUS/etc.) into a 32-bit float WAV
+    // Decodes any Android-supported audio (M4A/AAC/OGG/OPUS/ALAC/etc.) into a 32-bit float WAV
     fun decodeToFloatWav(inputFile: File, outWavFile: File): DecodedInfo {
         val extractor = MediaExtractor()
-        extractor.setDataSource(inputFile.absolutePath)
-        var trackIdx = -1
-        var inputFormat: MediaFormat? = null
-        for (i in 0 until extractor.trackCount) {
-            val fmt = extractor.getTrackFormat(i)
-            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime.startsWith("audio/")) {
-                trackIdx = i
-                inputFormat = fmt
-                break
-            }
-        }
-        require(trackIdx >= 0 && inputFormat != null) { "Аудиодорожка не найдена" }
-        extractor.selectTrack(trackIdx)
+        var codec: MediaCodec? = null
+        var codecStarted = false
+        var bos: BufferedOutputStream? = null
 
-        val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/unknown"
-        val codecLabel = when {
-            mime.contains("mp4a") || mime.contains("aac") -> "AAC/M4A"
-            mime.contains("opus") -> "OPUS"
-            mime.contains("vorbis") -> "OGG/Vorbis"
-            mime.contains("flac") -> "FLAC"
-            mime.contains("mpeg") -> "MP3"
-            else -> mime.removePrefix("audio/").uppercase()
-        }
-        val isLossy = !mime.contains("flac") && !mime.contains("raw")
-
-        // Request float PCM when supported to preserve headroom
-        inputFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(inputFormat, null, null, 0)
-        codec.start()
-
-        var sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
-
-        val fos = FileOutputStream(outWavFile)
-        val bos = BufferedOutputStream(fos, 65536)
-        bos.write(ByteArray(44)) // placeholder header
+        var codecLabel = "AUDIO"
+        var isLossy = true
+        var sampleRate = 44100
+        var channels = 2
         var totalDataBytes = 0L
-        val info = MediaCodec.BufferInfo()
-        var sawInputEos = false
-        var sawOutputEos = false
-        val floatBuf = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
 
         try {
+            extractor.setDataSource(inputFile.absolutePath)
+            var trackIdx = -1
+            var inputFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) {
+                    trackIdx = i
+                    inputFormat = fmt
+                    break
+                }
+            }
+            require(trackIdx >= 0 && inputFormat != null) { "Аудиодорожка не найдена" }
+            extractor.selectTrack(trackIdx)
+
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/unknown"
+            codecLabel = when {
+                mime.contains("mp4a") || mime.contains("aac") -> "AAC/M4A"
+                mime.contains("alac") -> "ALAC"
+                mime.contains("opus") -> "OPUS"
+                mime.contains("vorbis") -> "OGG/Vorbis"
+                mime.contains("flac") -> "FLAC"
+                mime.contains("mpeg") -> "MP3"
+                else -> mime.removePrefix("audio/").uppercase()
+            }
+            isLossy = !mime.contains("flac") && !mime.contains("raw") && !mime.contains("alac")
+
+            // Request float PCM when supported to preserve headroom
+            inputFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
+            val dec = MediaCodec.createDecoderByType(mime)
+            codec = dec
+            dec.configure(inputFormat, null, null, 0)
+            dec.start()
+            codecStarted = true
+
+            sampleRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            channels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
+
+            val outStream = BufferedOutputStream(FileOutputStream(outWavFile), 65536)
+            bos = outStream
+            outStream.write(ByteArray(44)) // placeholder header
+
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            val floatBuf = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
+
             while (!sawOutputEos) {
                 if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10000)
+                    val inIdx = dec.dequeueInputBuffer(10000)
                     if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
+                        val buf = dec.getInputBuffer(inIdx)!!
                         val read = extractor.readSampleData(buf, 0)
                         if (read < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             sawInputEos = true
                         } else {
-                            codec.queueInputBuffer(inIdx, 0, read, extractor.sampleTime, 0)
+                            dec.queueInputBuffer(inIdx, 0, read, extractor.sampleTime, 0)
                             extractor.advance()
                         }
                     }
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(info, 10000)
+                val outIdx = dec.dequeueOutputBuffer(info, 10000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
+                        val outFmt = dec.outputFormat
                         sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         pcmEncoding = if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
@@ -96,7 +111,7 @@ object AndroidCodecHelper {
                         }
                     }
                     outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        val outBuf = dec.getOutputBuffer(outIdx)!!
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
@@ -104,7 +119,7 @@ object AndroidCodecHelper {
                             if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                                 val bytes = ByteArray(info.size)
                                 outBuf.get(bytes)
-                                bos.write(bytes)
+                                outStream.write(bytes)
                                 totalDataBytes += bytes.size
                             } else {
                                 // Convert 16-bit PCM to 32-bit float
@@ -118,25 +133,28 @@ object AndroidCodecHelper {
                                         floatBuf.putFloat(s)
                                     }
                                     val nBytes = chunk * 4
-                                    bos.write(floatBuf.array(), 0, nBytes)
+                                    outStream.write(floatBuf.array(), 0, nBytes)
                                     totalDataBytes += nBytes
                                     i += chunk
                                 }
                             }
+                            if (totalDataBytes > MAX_WAV_DATA_BYTES) {
+                                error("Декодированный файл превышает лимит 4 ГБ")
+                            }
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
+                        dec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
                     }
                 }
             }
+            outStream.flush()
         } finally {
-            bos.flush()
-            bos.close()
-            codec.stop()
-            codec.release()
-            extractor.release()
+            runCatching { bos?.close() }
+            if (codecStarted) runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
         }
 
         // Write proper IEEE float WAV header
@@ -145,7 +163,7 @@ object AndroidCodecHelper {
             val blockAlign = (channels * 4).toShort()
             val byteRate = sampleRate * blockAlign
             hdr.put("RIFF".toByteArray())
-            hdr.putInt((36 + totalDataBytes).toInt())
+            hdr.putInt((36L + totalDataBytes).toInt())
             hdr.put("WAVE".toByteArray())
             hdr.put("fmt ".toByteArray())
             hdr.putInt(16)
@@ -191,59 +209,75 @@ object AndroidCodecHelper {
             }
         }
 
-        val codec = MediaCodec.createEncoderByType(mime)
-        codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-
-        val muxer = MediaMuxer(outFile.absolutePath, muxerFmt)
-        var muxerTrack = -1
+        var codec: MediaCodec? = null
+        var codecStarted = false
+        var muxer: MediaMuxer? = null
         var muxerStarted = false
-        val fis = FileInputStream(wav16File)
-        fis.skip(44) // skip standard WAV header
-        val readBuf = ByteArray(8192)
-        val info = MediaCodec.BufferInfo()
-        var sawInputEos = false
-        var sawOutputEos = false
-        var totalFramesFed = 0L
+        var fis: FileInputStream? = null
 
         try {
+            val enc = MediaCodec.createEncoderByType(mime)
+            codec = enc
+            enc.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            enc.start()
+            codecStarted = true
+
+            val mx = MediaMuxer(outFile.absolutePath, muxerFmt)
+            muxer = mx
+            var muxerTrack = -1
+
+            val inStream = FileInputStream(wav16File)
+            fis = inStream
+            var toSkip = 44L
+            while (toSkip > 0) {
+                val skipped = inStream.skip(toSkip)
+                if (skipped <= 0) break
+                toSkip -= skipped
+            }
+
+            val readBuf = ByteArray(8192)
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+            var totalFramesFed = 0L
+
             while (!sawOutputEos) {
                 if (!sawInputEos) {
-                    val inIdx = codec.dequeueInputBuffer(10000)
+                    val inIdx = enc.dequeueInputBuffer(10000)
                     if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
+                        val buf = enc.getInputBuffer(inIdx)!!
                         buf.clear()
                         val toRead = minOf(readBuf.size, buf.capacity())
-                        val read = fis.read(readBuf, 0, toRead)
+                        val read = inStream.read(readBuf, 0, toRead)
                         if (read < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            enc.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             sawInputEos = true
                         } else {
                             buf.put(readBuf, 0, read)
                             val ptsUs = (totalFramesFed * 1_000_000L) / sampleRate
                             totalFramesFed += read / 4L
-                            codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                            enc.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                         }
                     }
                 }
 
-                val outIdx = codec.dequeueOutputBuffer(info, 10000)
+                val outIdx = enc.dequeueOutputBuffer(info, 10000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         if (!muxerStarted) {
-                            muxerTrack = muxer.addTrack(codec.outputFormat)
-                            muxer.start()
+                            muxerTrack = mx.addTrack(enc.outputFormat)
+                            mx.start()
                             muxerStarted = true
                         }
                     }
                     outIdx >= 0 -> {
-                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        val outBuf = enc.getOutputBuffer(outIdx)!!
                         if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0 && muxerStarted) {
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            muxer.writeSampleData(muxerTrack, outBuf, info)
+                            mx.writeSampleData(muxerTrack, outBuf, info)
                         }
-                        codec.releaseOutputBuffer(outIdx, false)
+                        enc.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             sawOutputEos = true
                         }
@@ -251,11 +285,11 @@ object AndroidCodecHelper {
                 }
             }
         } finally {
-            fis.close()
-            codec.stop()
-            codec.release()
-            if (muxerStarted) muxer.stop()
-            muxer.release()
+            runCatching { fis?.close() }
+            if (codecStarted) runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
         }
     }
 }

@@ -14,6 +14,32 @@
 #include <thread>
 #include <vector>
 
+class MultibandPitchShifter {
+public:
+    static constexpr int32_t kMaxBlock = 256;
+
+    void prepare(int sampleRate, bool highQuality);
+    void reset();
+    int totalLatency() const;
+    void processBlock(
+        float* l, float* r, int32_t numFrames,
+        float targetLow, float targetMid, float targetHigh,
+        bool immediate = false
+    );
+
+private:
+    using SS = signalsmith::stretch::SignalsmithStretch<float>;
+
+    int sampleRate_ = 48000;
+    float tonalityLimit_ = 0.2f;
+    Lr4Crossover3Band crossover_;
+    std::unique_ptr<SS> bands_[3];
+    float smoothedSt_[3]{0.0f, 0.0f, 0.0f};
+    float appliedSt_[3]{999.0f, 999.0f, 999.0f};
+
+    std::vector<float> inL_[3], inR_[3], outL_[3], outR_[3];
+};
+
 class AudioEngine : public oboe::AudioStreamDataCallback {
 public:
     AudioEngine();
@@ -40,6 +66,7 @@ public:
 
     void setLoop(bool enabled, int64_t startFrame, int64_t endFrame);
     void updateParams(const DspParams& newParams);
+    void updatePitchCurve(const PitchCurveArray& nodes);
 
     // Real-time lossless 32-bit float WAV recording (lock-free from audio thread)
     bool startLiveRecord(const std::string& wavPath, std::string& outError);
@@ -71,6 +98,8 @@ private:
     void triggerFadeIn(int sampleRate);
     void recordWriterLoop(std::string wavPath, int sampleRate);
 
+    static bool isMultibandActive(const DspParams& p);
+    static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
@@ -88,10 +117,17 @@ private:
     DspParams pendingParams_;
     DspParams lastBuiltParams_;
     bool paramsDirty_ = false;
+    PitchCurveArray activeCurve_ = makeDefaultPitchCurve();
+    PitchCurveArray pendingCurve_ = makeDefaultPitchCurve();
+    bool curveDirty_ = false;
 
     // Active stretchers (owned by audio thread while stream is active)
     std::unique_ptr<RB> rb_;
     std::unique_ptr<SS> ss_;
+    std::unique_ptr<MultibandPitchShifter> mb_;
+    bool mbWasActive_ = false;
+    std::unique_ptr<SpectralPitchWarper> warper_;
+    bool warperWasActive_ = false;
 
     // Off-thread staged & retired stretchers (never allocated/freed on audio thread)
     std::unique_ptr<RB> stagedRb_;
@@ -105,7 +141,8 @@ private:
     float smoothedTempo_ = 1.0f;
     float smoothedGainDb_ = 0.0f;
     float smoothedFreqShift_ = 0.0f;
-    float smoothedSmear_ = 0.0f;
+    float smoothedDriftDepth_ = 0.0f;
+    float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;
     float lastAppliedFormant_ = 999.0f;
@@ -118,8 +155,8 @@ private:
     std::atomic<int64_t> pendingSeek_{-1};
 
     FrequencyShifter freqShifter_;
-    FdnSmearReverb reverb_;
-    OrganicDrift drift_;
+    FdnReverb reverb_;
+    OrganicPitchDrift drift_;
     PeakLimiter limiter_;
 
     std::atomic<bool> playing_{false};
@@ -141,6 +178,7 @@ private:
 
     std::atomic<float> exportProgress_{0.0f};
     std::atomic<bool> exportCancel_{false};
+    std::atomic<bool> exporting_{false};
 
     // Pre-allocated scratch buffers for real-time callback (no resize on audio thread)
     std::vector<float> inL_, inR_, outL_, outR_;

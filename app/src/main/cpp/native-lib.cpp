@@ -1,5 +1,6 @@
 #include <jni.h>
 #include "AudioEngine.h"
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -108,11 +109,13 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     JNIEnv*, jobject,
     jint engine, jfloat pitch, jfloat tempo,
     jboolean preserveFormants, jfloat formantShift,
-    jint transients, jint phase, jint window, jint channelsMode, jint detector,
+    jint window, jint channelsMode,
     jint ssMode,
     jfloat revMix, jfloat revRoom, jfloat revDamp,
     jfloat gainDb, jboolean limiterEnabled, jfloat ceilingDb, jboolean bypass,
-    jfloat smear, jfloat freqShiftHz, jfloat drift
+    jfloat freqShiftHz,
+    jint pitchModMode, jfloat driftDepth, jfloat driftSpeed,
+    jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -121,11 +124,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.tempoRatio = tempo;
     p.preserveFormants = preserveFormants == JNI_TRUE;
     p.formantSemitones = formantShift;
-    p.transients = transients;
-    p.phase = phase;
     p.window = window;
     p.channelsMode = channelsMode;
-    p.detector = detector;
     p.signalsmithMode = ssMode;
     p.reverbMix = revMix;
     p.reverbRoom = revRoom;
@@ -134,10 +134,36 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.limiterEnabled = limiterEnabled == JNI_TRUE;
     p.limiterCeilingDb = ceilingDb;
     p.bypass = bypass == JNI_TRUE;
-    p.smear = smear;
     p.freqShiftHz = freqShiftHz;
-    p.drift = drift;
+    p.pitchModMode = pitchModMode;
+    p.driftDepth = driftDepth;
+    p.driftSpeed = driftSpeed;
+    p.bandLowSt = bandLowSt;
+    p.bandMidSt = bandMidSt;
+    p.bandHighSt = bandHighSt;
     gEngine->updateParams(p);
+}
+
+JNIEXPORT void JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdatePitchCurve(
+    JNIEnv* env, jobject, jfloatArray packed
+) {
+    if (!gEngine || !packed) return;
+    jsize len = env->GetArrayLength(packed);
+    if (len < kCurveNodeCount * 5) return;
+    jfloat* vals = env->GetFloatArrayElements(packed, nullptr);
+    if (!vals) return;
+    PitchCurveArray nodes = makeDefaultPitchCurve();
+    for (int i = 0; i < kCurveNodeCount; ++i) {
+        int base = i * 5;
+        nodes[i].enabled = vals[base + 0] > 0.5f;
+        nodes[i].type = std::clamp(static_cast<int>(vals[base + 1]), 0, 2);
+        nodes[i].freqHz = std::clamp(vals[base + 2], 20.0f, 20000.0f);
+        nodes[i].gainSt = std::clamp(vals[base + 3], -12.0f, 12.0f);
+        nodes[i].q = std::clamp(vals[base + 4], 0.15f, 8.0f);
+    }
+    env->ReleaseFloatArrayElements(packed, vals, JNI_ABORT);
+    gEngine->updatePitchCurve(nodes);
 }
 
 JNIEXPORT jstring JNICALL

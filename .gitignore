@@ -1,0 +1,42 @@
+# Built application files
+*.apk
+*.ap_
+*.aab
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+release/
+
+# Gradle & NDK
+.gradle/
+build/
+app/build/
+app/.cxx/
+.externalNativeBuild/
+.cxx/
+
+# Local configuration (SDK path, etc.)
+local.properties
+
+# Android Studio / IntelliJ
+*.iml
+.idea/
+captures/
+
+# Signing keys & patch archives (never commit secrets!)
+*.keystore
+*.jks
+keystore-base64.txt
+pitchmaster-*.zip
+
+# OS files
+.DS_Store
+Thumbs.db

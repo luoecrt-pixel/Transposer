@@ -8,34 +8,45 @@
 #include "dr_flac.h"
 #include "dr_mp3.h"
 #include "FLAC/stream_encoder.h"
+
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
 namespace AudioFileIO {
 
-static void deinterleaveToStereo(
+namespace {
+constexpr uint64_t kDecodeChunkFrames = 8192;
+constexpr uint64_t kMaxWavDataBytes = 0xFFFFF000ull; // stay safely under 4 GB RIFF limit
+constexpr uint64_t kMaxReserveFrames = 48000ull * 60ull * 30ull; // cap initial reserve at 30 min @ 48 kHz
+
+void appendInterleavedToStereo(
     const float* interleaved,
-    int64_t frames,
+    uint64_t frames,
     int channels,
     AudioBufferStereo& out
 ) {
-    out.left.resize(static_cast<size_t>(frames));
-    out.right.resize(static_cast<size_t>(frames));
+    const size_t base = out.left.size();
+    const size_t n = static_cast<size_t>(frames);
+    out.left.resize(base + n);
+    out.right.resize(base + n);
     if (channels == 1) {
-        for (int64_t i = 0; i < frames; ++i) {
+        for (size_t i = 0; i < n; ++i) {
             float s = interleaved[i];
-            out.left[static_cast<size_t>(i)] = s;
-            out.right[static_cast<size_t>(i)] = s;
+            out.left[base + i] = s;
+            out.right[base + i] = s;
         }
     } else {
-        for (int64_t i = 0; i < frames; ++i) {
-            out.left[static_cast<size_t>(i)] = interleaved[i * channels];
-            out.right[static_cast<size_t>(i)] = interleaved[i * channels + 1];
+        const size_t ch = static_cast<size_t>(channels);
+        for (size_t i = 0; i < n; ++i) {
+            out.left[base + i] = interleaved[i * ch];
+            out.right[base + i] = interleaved[i * ch + 1];
         }
     }
 }
+} // namespace
 
 bool loadAudioFile(
     const std::string& path,
@@ -53,25 +64,37 @@ bool loadAudioFile(
             outError = "Не удалось открыть WAV-файл";
             return false;
         }
-        int64_t total = static_cast<int64_t>(wav.totalPCMFrameCount);
-        int ch = static_cast<int>(wav.channels);
-        if (total <= 0 || ch <= 0) {
+        const int ch = static_cast<int>(wav.channels);
+        if (ch <= 0 || wav.sampleRate == 0) {
             drwav_uninit(&wav);
-            outError = "Пустой WAV-файл";
+            outError = "Некорректный WAV-файл";
             return false;
         }
-        std::vector<float> raw(static_cast<size_t>(total * ch));
-        uint64_t read = drwav_read_pcm_frames_f32(&wav, wav.totalPCMFrameCount, raw.data());
+        if (wav.totalPCMFrameCount > 0) {
+            size_t hint = static_cast<size_t>(std::min<uint64_t>(wav.totalPCMFrameCount, kMaxReserveFrames));
+            outBuffer.left.reserve(hint);
+            outBuffer.right.reserve(hint);
+        }
+        std::vector<float> chunk(static_cast<size_t>(kDecodeChunkFrames) * static_cast<size_t>(ch));
+        while (true) {
+            uint64_t got = drwav_read_pcm_frames_f32(&wav, kDecodeChunkFrames, chunk.data());
+            if (got == 0) break;
+            appendInterleavedToStereo(chunk.data(), got, ch, outBuffer);
+        }
         outInfo.sampleRate = static_cast<int>(wav.sampleRate);
         outInfo.channels = ch;
         outInfo.bitsPerSample = static_cast<int>(wav.bitsPerSample);
         outInfo.isFloat = (wav.translatedFormatTag == DR_WAVE_FORMAT_IEEE_FLOAT);
         outInfo.isLossy = false;
-        outInfo.totalFrames = static_cast<int64_t>(read);
+        outInfo.totalFrames = outBuffer.frames();
         outInfo.codecName = "WAV";
         drwav_uninit(&wav);
+
+        if (outBuffer.empty()) {
+            outError = "Пустой WAV-файл";
+            return false;
+        }
         outBuffer.sampleRate = outInfo.sampleRate;
-        deinterleaveToStereo(raw.data(), static_cast<int64_t>(read), ch, outBuffer);
         return true;
     }
 
@@ -81,25 +104,37 @@ bool loadAudioFile(
             outError = "Не удалось открыть FLAC-файл";
             return false;
         }
-        int64_t total = static_cast<int64_t>(flac->totalPCMFrameCount);
-        int ch = static_cast<int>(flac->channels);
-        if (total <= 0 || ch <= 0) {
+        const int ch = static_cast<int>(flac->channels);
+        if (ch <= 0 || flac->sampleRate == 0) {
             drflac_close(flac);
-            outError = "Пустой FLAC-файл";
+            outError = "Некорректный FLAC-файл";
             return false;
         }
-        std::vector<float> raw(static_cast<size_t>(total * ch));
-        uint64_t read = drflac_read_pcm_frames_f32(flac, flac->totalPCMFrameCount, raw.data());
+        if (flac->totalPCMFrameCount > 0) {
+            size_t hint = static_cast<size_t>(std::min<uint64_t>(flac->totalPCMFrameCount, kMaxReserveFrames));
+            outBuffer.left.reserve(hint);
+            outBuffer.right.reserve(hint);
+        }
+        std::vector<float> chunk(static_cast<size_t>(kDecodeChunkFrames) * static_cast<size_t>(ch));
+        while (true) {
+            uint64_t got = drflac_read_pcm_frames_f32(flac, kDecodeChunkFrames, chunk.data());
+            if (got == 0) break;
+            appendInterleavedToStereo(chunk.data(), got, ch, outBuffer);
+        }
         outInfo.sampleRate = static_cast<int>(flac->sampleRate);
         outInfo.channels = ch;
         outInfo.bitsPerSample = static_cast<int>(flac->bitsPerSample);
         outInfo.isFloat = false;
         outInfo.isLossy = false;
-        outInfo.totalFrames = static_cast<int64_t>(read);
+        outInfo.totalFrames = outBuffer.frames();
         outInfo.codecName = "FLAC";
         drflac_close(flac);
+
+        if (outBuffer.empty()) {
+            outError = "Пустой FLAC-файл";
+            return false;
+        }
         outBuffer.sampleRate = outInfo.sampleRate;
-        deinterleaveToStereo(raw.data(), static_cast<int64_t>(read), ch, outBuffer);
         return true;
     }
 
@@ -109,25 +144,32 @@ bool loadAudioFile(
             outError = "Не удалось открыть MP3-файл";
             return false;
         }
-        uint64_t total = drmp3_get_pcm_frame_count(&mp3);
-        int ch = static_cast<int>(mp3.channels);
-        if (total == 0 || ch <= 0) {
+        const int ch = static_cast<int>(mp3.channels);
+        if (ch <= 0 || mp3.sampleRate == 0) {
             drmp3_uninit(&mp3);
-            outError = "Пустой MP3-файл";
+            outError = "Некорректный MP3-файл";
             return false;
         }
-        std::vector<float> raw(static_cast<size_t>(total * ch));
-        uint64_t read = drmp3_read_pcm_frames_f32(&mp3, total, raw.data());
+        std::vector<float> chunk(static_cast<size_t>(kDecodeChunkFrames) * static_cast<size_t>(ch));
+        while (true) {
+            uint64_t got = drmp3_read_pcm_frames_f32(&mp3, kDecodeChunkFrames, chunk.data());
+            if (got == 0) break;
+            appendInterleavedToStereo(chunk.data(), got, ch, outBuffer);
+        }
         outInfo.sampleRate = static_cast<int>(mp3.sampleRate);
         outInfo.channels = ch;
         outInfo.bitsPerSample = 0;
         outInfo.isFloat = false;
         outInfo.isLossy = true;
-        outInfo.totalFrames = static_cast<int64_t>(read);
+        outInfo.totalFrames = outBuffer.frames();
         outInfo.codecName = "MP3";
         drmp3_uninit(&mp3);
+
+        if (outBuffer.empty()) {
+            outError = "Пустой MP3-файл";
+            return false;
+        }
         outBuffer.sampleRate = outInfo.sampleRate;
-        deinterleaveToStereo(raw.data(), static_cast<int64_t>(read), ch, outBuffer);
         return true;
     }
 
@@ -144,21 +186,31 @@ bool writeWavFile(
     DitherMode dither,
     std::string& outError
 ) {
+    const uint16_t channels = 2;
+    const uint16_t formatTag = isFloat ? 3 : 1;
+    const uint16_t bytesPerSample = static_cast<uint16_t>(bitsPerSample / 8);
+    const uint16_t blockAlign = channels * bytesPerSample;
+    const int64_t frames = buffer.frames();
+    if (frames < 0 || bytesPerSample == 0 || sampleRate <= 0) {
+        outError = "Некорректные параметры WAV";
+        return false;
+    }
+    const uint64_t dataSize64 = static_cast<uint64_t>(frames) * static_cast<uint64_t>(blockAlign);
+    if (dataSize64 > kMaxWavDataBytes) {
+        outError = "WAV превышает лимит 4 ГБ — выберите FLAC или уменьшите частоту";
+        return false;
+    }
+
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) {
         outError = "Не удалось создать WAV-файл";
         return false;
     }
 
-    const uint16_t channels = 2;
-    const uint16_t formatTag = isFloat ? 3 : 1;
-    const uint16_t bytesPerSample = static_cast<uint16_t>(bitsPerSample / 8);
-    const uint16_t blockAlign = channels * bytesPerSample;
     const uint32_t byteRate = static_cast<uint32_t>(sampleRate) * blockAlign;
-    const int64_t frames = buffer.frames();
-    const uint32_t dataSize = static_cast<uint32_t>(frames * blockAlign);
-    const uint32_t riffSize = 36 + dataSize;
-    const uint32_t fmtSize = 16;
+    const uint32_t dataSize = static_cast<uint32_t>(dataSize64);
+    const uint32_t riffSize = 36u + dataSize;
+    const uint32_t fmtSize = 16u;
     const uint32_t sr = static_cast<uint32_t>(sampleRate);
     const uint16_t bps = static_cast<uint16_t>(bitsPerSample);
 
@@ -221,7 +273,13 @@ bool writeWavFile(
         }
     }
 
+    const bool writeOk = (std::ferror(f) == 0);
     std::fclose(f);
+    if (!writeOk) {
+        std::remove(path.c_str());
+        outError = "Ошибка записи WAV (возможно, недостаточно места)";
+        return false;
+    }
     return true;
 }
 

@@ -42,6 +42,92 @@ void writeWavFloatHeader(FILE* f, uint32_t sampleRate, uint32_t dataBytes) {
 }
 } // namespace
 
+// ---------------- MultibandPitchShifter ----------------
+
+void MultibandPitchShifter::prepare(int sampleRate, bool highQuality) {
+    sampleRate_ = std::max(8000, sampleRate);
+    tonalityLimit_ = std::min(0.45f, 8000.0f / static_cast<float>(sampleRate_));
+    crossover_.prepare(sampleRate_, 300.0, 3000.0);
+
+    for (int b = 0; b < 3; ++b) {
+        bands_[b] = std::make_unique<SS>();
+        if (highQuality) {
+            bands_[b]->presetDefault(2, static_cast<float>(sampleRate_));
+        } else {
+            bands_[b]->presetCheaper(2, static_cast<float>(sampleRate_));
+        }
+        inL_[b].assign(kMaxBlock, 0.0f);
+        inR_[b].assign(kMaxBlock, 0.0f);
+        outL_[b].assign(kMaxBlock, 0.0f);
+        outR_[b].assign(kMaxBlock, 0.0f);
+        smoothedSt_[b] = 0.0f;
+        appliedSt_[b] = 999.0f;
+    }
+}
+
+void MultibandPitchShifter::reset() {
+    crossover_.reset();
+    for (int b = 0; b < 3; ++b) {
+        if (bands_[b]) bands_[b]->reset();
+        smoothedSt_[b] = 0.0f;
+        appliedSt_[b] = 999.0f;
+    }
+}
+
+int MultibandPitchShifter::totalLatency() const {
+    if (!bands_[0]) return 0;
+    return bands_[0]->inputLatency() + bands_[0]->outputLatency();
+}
+
+void MultibandPitchShifter::processBlock(
+    float* l, float* r, int32_t numFrames,
+    float targetLow, float targetMid, float targetHigh,
+    bool immediate
+) {
+    if (!bands_[0] || numFrames <= 0) return;
+
+    const float targets[3] = { targetLow, targetMid, targetHigh };
+    int32_t offset = 0;
+    while (offset < numFrames) {
+        const int32_t n = std::min(kMaxBlock, numFrames - offset);
+        const float dtSec = static_cast<float>(n) / static_cast<float>(sampleRate_);
+        const float alpha = immediate ? 1.0f : (1.0f - std::exp(-dtSec / kSmoothTimeSec));
+
+        for (int b = 0; b < 3; ++b) {
+            smoothedSt_[b] += (targets[b] - smoothedSt_[b]) * alpha;
+            if (std::abs(targets[b] - smoothedSt_[b]) < 1e-4f) smoothedSt_[b] = targets[b];
+            if (std::abs(smoothedSt_[b] - appliedSt_[b]) > 1e-4f) {
+                bands_[b]->setTransposeSemitones(smoothedSt_[b], tonalityLimit_);
+                appliedSt_[b] = smoothedSt_[b];
+            }
+        }
+
+        for (int32_t i = 0; i < n; ++i) {
+            crossover_.processStereo(
+                l[offset + i], r[offset + i],
+                inL_[0][i], inR_[0][i],
+                inL_[1][i], inR_[1][i],
+                inL_[2][i], inR_[2][i]
+            );
+        }
+
+        for (int b = 0; b < 3; ++b) {
+            float* inPtrs[2] = { inL_[b].data(), inR_[b].data() };
+            float* outPtrs[2] = { outL_[b].data(), outR_[b].data() };
+            bands_[b]->process(inPtrs, n, outPtrs, n);
+        }
+
+        for (int32_t i = 0; i < n; ++i) {
+            l[offset + i] = outL_[0][i] + outL_[1][i] + outL_[2][i];
+            r[offset + i] = outR_[0][i] + outR_[1][i] + outR_[2][i];
+        }
+
+        offset += n;
+    }
+}
+
+// ---------------- AudioEngine ----------------
+
 AudioEngine::AudioEngine() {
     inL_.resize(kScratchSize, 0.0f);
     inR_.resize(kScratchSize, 0.0f);
@@ -97,41 +183,36 @@ void AudioEngine::openStream(int sampleRate) {
     }
 }
 
+bool AudioEngine::isMultibandActive(const DspParams& p) {
+    return p.pitchModMode == static_cast<int>(PitchModMode::MULTIBAND) &&
+           (std::abs(p.bandLowSt) > 0.005f ||
+            std::abs(p.bandMidSt) > 0.005f ||
+            std::abs(p.bandHighSt) > 0.005f);
+}
+
+bool AudioEngine::isCurveModeActive(const DspParams& p, const PitchCurveArray& curve) {
+    return p.pitchModMode == static_cast<int>(PitchModMode::CURVE) &&
+           SpectralPitchWarper::isCurveActive(curve);
+}
+
 bool AudioEngine::needsStructuralRebuild(const DspParams& a, const DspParams& b) {
     return a.engine != b.engine ||
            a.window != b.window ||
            a.channelsMode != b.channelsMode ||
-           a.signalsmithMode != b.signalsmithMode ||
-           a.transients != b.transients ||
-           a.phase != b.phase ||
-           a.detector != b.detector;
+           a.signalsmithMode != b.signalsmithMode;
 }
 
 RB::Options AudioEngine::buildRubberBandOptions(const DspParams& p, bool offline) {
     RB::Options opts = offline ? RB::OptionProcessOffline : RB::OptionProcessRealTime;
-    opts |= (p.engine == static_cast<int>(EngineType::RUBBERBAND_R3))
-        ? RB::OptionEngineFiner
-        : RB::OptionEngineFaster;
-
+    opts |= RB::OptionEngineFiner;
     opts |= p.preserveFormants ? RB::OptionFormantPreserved : RB::OptionFormantShifted;
 
-    switch (p.transients) {
-        case 1: opts |= RB::OptionTransientsMixed; break;
-        case 2: opts |= RB::OptionTransientsSmooth; break;
-        default: opts |= RB::OptionTransientsCrisp; break;
-    }
-    opts |= (p.phase == 1) ? RB::OptionPhaseIndependent : RB::OptionPhaseLaminar;
     switch (p.window) {
         case 1: opts |= RB::OptionWindowShort; break;
         case 2: opts |= RB::OptionWindowLong; break;
         default: opts |= RB::OptionWindowStandard; break;
     }
     opts |= (p.channelsMode == 1) ? RB::OptionChannelsApart : RB::OptionChannelsTogether;
-    switch (p.detector) {
-        case 1: opts |= RB::OptionDetectorPercussive; break;
-        case 2: opts |= RB::OptionDetectorSoft; break;
-        default: opts |= RB::OptionDetectorCompound; break;
-    }
     opts |= offline ? RB::OptionPitchHighQuality : RB::OptionPitchHighConsistency;
     return opts;
 }
@@ -168,6 +249,7 @@ bool AudioEngine::loadFile(
     bool overrideLossy,
     std::string& outError
 ) {
+    exportCancel_.store(true);
     stopLiveRecord();
     playing_.store(false);
     closeStream();
@@ -205,6 +287,10 @@ bool AudioEngine::loadFile(
             activeParams_ = pendingParams_;
             paramsDirty_ = false;
         }
+        if (curveDirty_) {
+            activeCurve_ = pendingCurve_;
+            curveDirty_ = false;
+        }
         lastBuiltParams_ = activeParams_;
         stagedRb_.reset();
         stagedSs_.reset();
@@ -217,19 +303,29 @@ bool AudioEngine::loadFile(
     smoothedTempo_ = activeParams_.tempoRatio;
     smoothedGainDb_ = activeParams_.gainDb;
     smoothedFreqShift_ = activeParams_.freqShiftHz;
-    smoothedSmear_ = activeParams_.smear;
+    smoothedDriftDepth_ = (activeParams_.pitchModMode == static_cast<int>(PitchModMode::RANDOM))
+        ? activeParams_.driftDepth : 0.0f;
+    prevDriftSt_ = 0.0f;
     lastAppliedPitch_ = 999.0f;
     lastAppliedTempo_ = -1.0f;
     lastAppliedFormant_ = 999.0f;
 
     rb_.reset();
     ss_.reset();
-    if (activeParams_.engine == static_cast<int>(EngineType::RUBBERBAND_R3) ||
-        activeParams_.engine == static_cast<int>(EngineType::RUBBERBAND_R2)) {
-        rb_ = createRubberBand(master_.sampleRate, activeParams_);
-    } else if (activeParams_.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
+    if (activeParams_.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
         ss_ = createSignalsmith(master_.sampleRate, activeParams_);
+    } else if (activeParams_.engine != static_cast<int>(EngineType::TAPE_SINC)) {
+        rb_ = createRubberBand(master_.sampleRate, activeParams_);
     }
+
+    mb_ = std::make_unique<MultibandPitchShifter>();
+    mb_->prepare(master_.sampleRate, false);
+    mbWasActive_ = false;
+
+    warper_ = std::make_unique<SpectralPitchWarper>();
+    warper_->prepare(master_.sampleRate, 1024);
+    warper_->setTargetCurve(activeCurve_, true);
+    warperWasActive_ = false;
 
     freqShifter_.prepare(master_.sampleRate);
     reverb_.prepare(master_.sampleRate);
@@ -241,8 +337,13 @@ bool AudioEngine::loadFile(
 }
 
 void AudioEngine::setPlaying(bool play) {
-    if (totalFrames_.load() <= 0) return;
+    int64_t total = totalFrames_.load();
+    if (total <= 0) return;
     if (play) {
+        if (exporting_.load()) return;
+        if (readPos_.load() >= static_cast<double>(std::max<int64_t>(0, total - 2))) {
+            pendingSeek_.store(0);
+        }
         pendingFadeIn_.store(true);
     }
     playing_.store(play);
@@ -252,7 +353,7 @@ void AudioEngine::seekToFrame(int64_t frame) {
     int64_t total = totalFrames_.load();
     if (total <= 0) return;
     int64_t clamped = std::clamp<int64_t>(frame, 0, total - 1);
-    if (playing_.load()) {
+    if (playing_.load() || exporting_.load()) {
         pendingSeek_.store(clamped);
     } else {
         std::lock_guard<std::mutex> lock(dspMutex_);
@@ -261,6 +362,8 @@ void AudioEngine::seekToFrame(int64_t frame) {
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
+        if (mb_) mb_->reset();
+        if (warper_) warper_->reset();
         freqShifter_.reset();
         reverb_.reset();
         pendingFadeIn_.store(true);
@@ -274,6 +377,12 @@ void AudioEngine::setLoop(bool enabled, int64_t startFrame, int64_t endFrame) {
     loopStart_.store(s);
     loopEnd_.store(e);
     loopEnabled_.store(enabled);
+}
+
+void AudioEngine::updatePitchCurve(const PitchCurveArray& nodes) {
+    std::lock_guard<std::mutex> lock(paramMutex_);
+    pendingCurve_ = nodes;
+    curveDirty_ = true;
 }
 
 void AudioEngine::updateParams(const DspParams& newParams) {
@@ -302,11 +411,10 @@ void AudioEngine::updateParams(const DspParams& newParams) {
     if (needBuild) {
         std::unique_ptr<RB> newRb;
         std::unique_ptr<SS> newSs;
-        if (newParams.engine == static_cast<int>(EngineType::RUBBERBAND_R3) ||
-            newParams.engine == static_cast<int>(EngineType::RUBBERBAND_R2)) {
-            newRb = createRubberBand(sr, newParams);
-        } else if (newParams.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
+        if (newParams.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
             newSs = createSignalsmith(sr, newParams);
+        } else if (newParams.engine != static_cast<int>(EngineType::TAPE_SINC)) {
+            newRb = createRubberBand(sr, newParams);
         }
 
         std::lock_guard<std::mutex> lock(paramMutex_);
@@ -331,16 +439,11 @@ bool AudioEngine::startLiveRecord(const std::string& wavPath, std::string& outEr
         outError = "Сначала откройте аудиофайл";
         return false;
     }
-    if (stream_ && stream_->getSampleRate() > 0) {
-        sr = stream_->getSampleRate();
-    }
-
     if (recordThread_.joinable()) {
         recordStopFlag_.store(true);
         recordThread_.join();
     }
 
-    // Quick test that path is writable
     FILE* test = std::fopen(wavPath.c_str(), "wb");
     if (!test) {
         outError = "Не удалось создать файл записи";
@@ -393,7 +496,6 @@ void AudioEngine::recordWriterLoop(std::string wavPath, int sampleRate) {
         }
     }
 
-    // Clamp WAV32 data size safely below 4 GB
     uint64_t dataBytes64 = totalFloats * sizeof(float);
     uint32_t dataBytes = (dataBytes64 > 0xFFFFF000ull) ? 0xFFFFF000u : static_cast<uint32_t>(dataBytes64);
     std::fseek(f, 0, SEEK_SET);
@@ -463,6 +565,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 activeParams_ = pendingParams_;
                 paramsDirty_ = false;
             }
+            if (curveDirty_) {
+                activeCurve_ = pendingCurve_;
+                curveDirty_ = false;
+                if (warper_) warper_->setTargetCurve(activeCurve_, false);
+            }
         }
     }
 
@@ -476,6 +583,23 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         triggerFadeIn(sr);
     }
 
+    const bool mbNowActive = !activeParams_.bypass && isMultibandActive(activeParams_);
+    if (mbNowActive != mbWasActive_) {
+        if (mb_) mb_->reset();
+        mbWasActive_ = mbNowActive;
+        triggerFadeIn(sr);
+    }
+
+    const bool warperNowActive = !activeParams_.bypass && isCurveModeActive(activeParams_, activeCurve_);
+    if (warperNowActive != warperWasActive_) {
+        if (warper_) {
+            warper_->reset();
+            warper_->setTargetCurve(activeCurve_, true);
+        }
+        warperWasActive_ = warperNowActive;
+        triggerFadeIn(sr);
+    }
+
     double pos = readPos_.load();
     int64_t seekTarget = pendingSeek_.exchange(-1);
     if (seekTarget >= 0) {
@@ -483,6 +607,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         ssFracAccum_ = 0.0;
         if (rb_) rb_->reset();
         if (ss_) ss_->reset();
+        if (mb_) mb_->reset();
+        if (warper_) warper_->reset();
         freqShifter_.reset();
         reverb_.reset();
         triggerFadeIn(sr);
@@ -502,25 +628,23 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
 
         const float prevTempo = smoothedTempo_;
         const float prevGainLin = dbToLinear(smoothedGainDb_);
+        const float targetDriftDepth = (p.pitchModMode == static_cast<int>(PitchModMode::RANDOM))
+            ? p.driftDepth : 0.0f;
 
         smoothedPitch_ += (p.pitchSemitones - smoothedPitch_) * alpha;
         smoothedTempo_ += (p.tempoRatio - smoothedTempo_) * alpha;
         smoothedGainDb_ += (p.gainDb - smoothedGainDb_) * alpha;
         smoothedFreqShift_ += (p.freqShiftHz - smoothedFreqShift_) * alpha;
-        smoothedSmear_ += (p.smear - smoothedSmear_) * alpha;
+        smoothedDriftDepth_ += (targetDriftDepth - smoothedDriftDepth_) * alpha;
 
         if (std::abs(p.pitchSemitones - smoothedPitch_) < 1e-4f) smoothedPitch_ = p.pitchSemitones;
         if (std::abs(p.tempoRatio - smoothedTempo_) < 1e-4f) smoothedTempo_ = p.tempoRatio;
         if (std::abs(p.gainDb - smoothedGainDb_) < 1e-4f) smoothedGainDb_ = p.gainDb;
         if (std::abs(p.freqShiftHz - smoothedFreqShift_) < 1e-4f) smoothedFreqShift_ = p.freqShiftHz;
-        if (std::abs(p.smear - smoothedSmear_) < 1e-4f) smoothedSmear_ = p.smear;
+        if (std::abs(targetDriftDepth - smoothedDriftDepth_) < 1e-4f) smoothedDriftDepth_ = targetDriftDepth;
 
-        const OrganicDrift::Values dv = drift_.advance(dtSec, p.drift);
-        const float effPitch = std::clamp(smoothedPitch_ + dv.pitchSemitones, -24.5f, 24.5f);
-        const float effFreqShift = smoothedFreqShift_ + dv.freqHz;
-        const float panL = 1.0f - std::max(0.0f, dv.pan);
-        const float panR = 1.0f + std::min(0.0f, dv.pan);
-
+        const float driftSt = drift_.advance(dtSec, smoothedDriftDepth_, p.driftSpeed);
+        const float effPitch = std::clamp(smoothedPitch_ + driftSt, -26.0f, 26.0f);
         const float nextGainLin = dbToLinear(smoothedGainDb_);
 
         if (p.bypass) {
@@ -544,9 +668,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         }
 
         if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
-            const double driftRatio = std::pow(2.0, static_cast<double>(dv.pitchSemitones) / 12.0);
-            const double r0 = std::clamp(static_cast<double>(prevTempo) * driftRatio, 0.25, 3.0);
-            const double r1 = std::clamp(static_cast<double>(smoothedTempo_) * driftRatio, 0.25, 3.0);
+            const double driftRatio0 = std::pow(2.0, static_cast<double>(prevDriftSt_) / 12.0);
+            const double driftRatio1 = std::pow(2.0, static_cast<double>(driftSt) / 12.0);
+            const double r0 = std::clamp(static_cast<double>(prevTempo) * driftRatio0, 0.2, 3.5);
+            const double r1 = std::clamp(static_cast<double>(smoothedTempo_) * driftRatio1, 0.2, 3.5);
             const double rStep = (r1 - r0) / static_cast<double>(block);
             double rate = r0;
             for (int32_t i = 0; i < block; ++i) {
@@ -648,9 +773,12 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             }
         }
 
-        const float effRevMix = std::clamp(std::max(p.reverbMix, smoothedSmear_ * 0.85f), 0.0f, 0.95f);
-        const float effRevRoom = std::clamp(std::max(p.reverbRoom, 0.45f + smoothedSmear_ * 0.48f), 0.1f, 0.96f);
-        const float effRevDamp = std::clamp(std::max(p.reverbDamp, 0.25f + smoothedSmear_ * 0.55f), 0.05f, 0.95f);
+        // Optional 3-band or parametric spectral pitch curve (post main engine)
+        if (mbNowActive && mb_) {
+            mb_->processBlock(outL_.data(), outR_.data(), block, p.bandLowSt, p.bandMidSt, p.bandHighSt, false);
+        } else if (warperNowActive && warper_) {
+            warper_->processBlock(outL_.data(), outR_.data(), block, false);
+        }
 
         const float ceilLin = dbToLinear(p.limiterCeilingDb);
         const float gainStep = (nextGainLin - prevGainLin) / static_cast<float>(block);
@@ -658,10 +786,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         for (int32_t i = 0; i < block; ++i) {
             float l = outL_[static_cast<size_t>(i)];
             float r = outR_[static_cast<size_t>(i)];
-            freqShifter_.processStereo(l, r, effFreqShift);
-            reverb_.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, smoothedSmear_);
-            l *= gain * panL;
-            r *= gain * panR;
+            freqShifter_.processStereo(l, r, smoothedFreqShift_);
+            reverb_.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
+            l *= gain;
+            r *= gain;
             if (p.limiterEnabled) {
                 limiter_.processStereo(l, r, ceilLin);
             }
@@ -675,6 +803,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             gain += gainStep;
         }
 
+        prevDriftSt_ = driftSt;
         offset += block;
     }
 
@@ -692,20 +821,29 @@ bool AudioEngine::exportOffline(
     const ExportConfig& config,
     std::string& outError
 ) {
+    stopLiveRecord();
+    playing_.store(false);
+    exportCancel_.store(false);
+    exporting_.store(true);
+    struct ExportFlagGuard {
+        std::atomic<bool>& flag;
+        ~ExportFlagGuard() { flag.store(false); }
+    } exportGuard{exporting_};
+
+    std::lock_guard<std::mutex> dspLock(dspMutex_);
     if (master_.empty()) {
         outError = "Аудио не загружено";
         return false;
     }
 
-    stopLiveRecord();
-    playing_.store(false);
-    exportCancel_.store(false);
     exportProgress_.store(0.01f);
 
     DspParams p;
+    PitchCurveArray curve;
     {
         std::lock_guard<std::mutex> lock(paramMutex_);
         p = paramsDirty_ ? pendingParams_ : activeParams_;
+        curve = curveDirty_ ? pendingCurve_ : activeCurve_;
     }
 
     const int sr = master_.sampleRate;
@@ -713,6 +851,12 @@ bool AudioEngine::exportOffline(
     const double tempo = std::clamp(static_cast<double>(p.tempoRatio), 0.25, 3.0);
     const double pitchScale = std::pow(2.0, static_cast<double>(p.pitchSemitones) / 12.0);
     const double formantScale = std::pow(2.0, static_cast<double>(p.formantSemitones) / 12.0);
+    const bool driftActive = (p.pitchModMode == static_cast<int>(PitchModMode::RANDOM)) && (p.driftDepth > 0.001f);
+    const bool mbActive = isMultibandActive(p);
+    const bool curveActive = isCurveModeActive(p, curve);
+
+    OrganicPitchDrift offDrift;
+    offDrift.reset();
 
     AudioBufferStereo rendered;
     rendered.sampleRate = sr;
@@ -725,14 +869,35 @@ bool AudioEngine::exportOffline(
     if (p.bypass) {
         rendered.left = master_.left;
         rendered.right = master_.right;
-        exportProgress_.store(0.65f);
+        exportProgress_.store(0.60f);
     } else if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
-        int virtualInRate = static_cast<int>(std::llround(sr * tempo));
-        SincResampler::resampleOffline(master_.left, rendered.left, std::max(1000, virtualInRate), sr, 64);
-        if (exportCancel_.load()) { outError = "Отменено"; return false; }
-        exportProgress_.store(0.35f);
-        SincResampler::resampleOffline(master_.right, rendered.right, std::max(1000, virtualInRate), sr, 64);
-        exportProgress_.store(0.65f);
+        if (!driftActive) {
+            int virtualInRate = static_cast<int>(std::llround(sr * tempo));
+            SincResampler::resampleOffline(master_.left, rendered.left, std::max(1000, virtualInRate), sr, 64);
+            if (exportCancel_.load()) { outError = "Отменено"; return false; }
+            exportProgress_.store(0.30f);
+            SincResampler::resampleOffline(master_.right, rendered.right, std::max(1000, virtualInRate), sr, 64);
+            exportProgress_.store(0.60f);
+        } else {
+            double pos = 0.0;
+            const float dtSec = static_cast<float>(kSubBlock) / static_cast<float>(sr);
+            double prevRate = tempo;
+            while (pos < static_cast<double>(total - 1)) {
+                if (exportCancel_.load()) { outError = "Отменено"; return false; }
+                float driftSt = offDrift.advance(dtSec, p.driftDepth, p.driftSpeed);
+                double nextRate = std::clamp(tempo * std::pow(2.0, static_cast<double>(driftSt) / 12.0), 0.2, 3.5);
+                double rStep = (nextRate - prevRate) / static_cast<double>(kSubBlock);
+                double rate = prevRate;
+                for (int32_t i = 0; i < kSubBlock && pos < static_cast<double>(total - 1); ++i) {
+                    rendered.left.push_back(SincResampler::sampleRealtime(master_.left, pos, rate));
+                    rendered.right.push_back(SincResampler::sampleRealtime(master_.right, pos, rate));
+                    pos += rate;
+                    rate += rStep;
+                }
+                prevRate = nextRate;
+                exportProgress_.store(0.60f * static_cast<float>(pos / std::max<int64_t>(1, total)));
+            }
+        }
     } else if (p.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
         SS ss;
         if (p.signalsmithMode == 1) {
@@ -742,24 +907,36 @@ bool AudioEngine::exportOffline(
         } else {
             ss.presetDefault(2, static_cast<float>(sr));
         }
-        ss.setTransposeSemitones(p.pitchSemitones, std::min(0.45f, 8000.0f / static_cast<float>(sr)));
+        const float tonality = std::min(0.45f, 8000.0f / static_cast<float>(sr));
+        ss.setTransposeSemitones(p.pitchSemitones, tonality);
         ss.setFormantSemitones(p.preserveFormants ? p.formantSemitones : 0.0f, p.preserveFormants);
 
+        const int64_t stepBlock = driftActive ? kSubBlock : kBlock;
         int64_t pos = 0;
         double accum = 0.0;
-        std::vector<float> oL(kBlock), oR(kBlock);
+        std::vector<float> oL(static_cast<size_t>(stepBlock)), oR(static_cast<size_t>(stepBlock));
+        std::vector<float> iL, iR;
         while (pos < total) {
             if (exportCancel_.load()) { outError = "Отменено"; return false; }
-            accum += kBlock * tempo;
+            accum += stepBlock * tempo;
             int inCount = static_cast<int>(std::floor(accum));
             accum -= inCount;
             int64_t avail = std::min<int64_t>(inCount, total - pos);
-            int outCount = (avail == inCount) ? static_cast<int>(kBlock)
+            int outCount = (avail == inCount) ? static_cast<int>(stepBlock)
                 : std::max(1, static_cast<int>(std::llround(avail / tempo)));
 
-            std::vector<float> iL(static_cast<size_t>(avail)), iR(static_cast<size_t>(avail));
-            std::memcpy(iL.data(), master_.left.data() + pos, static_cast<size_t>(avail) * sizeof(float));
-            std::memcpy(iR.data(), master_.right.data() + pos, static_cast<size_t>(avail) * sizeof(float));
+            if (driftActive) {
+                float dtSec = static_cast<float>(outCount) / static_cast<float>(sr);
+                float driftSt = offDrift.advance(dtSec, p.driftDepth, p.driftSpeed);
+                ss.setTransposeSemitones(std::clamp(p.pitchSemitones + driftSt, -26.0f, 26.0f), tonality);
+            }
+
+            iL.resize(static_cast<size_t>(avail));
+            iR.resize(static_cast<size_t>(avail));
+            if (avail > 0) {
+                std::memcpy(iL.data(), master_.left.data() + pos, static_cast<size_t>(avail) * sizeof(float));
+                std::memcpy(iR.data(), master_.right.data() + pos, static_cast<size_t>(avail) * sizeof(float));
+            }
             float* inPtrs[2] = { iL.data(), iR.data() };
             float* outPtrs[2] = { oL.data(), oR.data() };
             ss.process(inPtrs, static_cast<int>(avail), outPtrs, outCount);
@@ -767,7 +944,7 @@ bool AudioEngine::exportOffline(
             rendered.left.insert(rendered.left.end(), oL.begin(), oL.begin() + outCount);
             rendered.right.insert(rendered.right.end(), oR.begin(), oR.begin() + outCount);
             pos += avail;
-            exportProgress_.store(0.65f * (static_cast<float>(pos) / total));
+            exportProgress_.store(0.60f * (static_cast<float>(pos) / total));
         }
         int lat = ss.outputLatency();
         if (lat > 0) {
@@ -777,7 +954,36 @@ bool AudioEngine::exportOffline(
             rendered.left.insert(rendered.left.end(), fL.begin(), fL.end());
             rendered.right.insert(rendered.right.end(), fR.begin(), fR.end());
         }
+    } else if (driftActive) {
+        // Rubber Band R3 with dynamic pitch drift requires RealTime + HighConsistency mode
+        RB rb(sr, 2, buildRubberBandOptions(p, false), 1.0 / tempo, pitchScale);
+        rb.setMaxProcessSize(static_cast<size_t>(kSubBlock));
+        rb.setFormantScale(formantScale);
+
+        std::vector<float> oL(kSubBlock), oR(kSubBlock);
+        for (int64_t pos = 0; pos < total; pos += kSubBlock) {
+            if (exportCancel_.load()) { outError = "Отменено"; return false; }
+            size_t count = static_cast<size_t>(std::min<int64_t>(kSubBlock, total - pos));
+            bool isFinal = (pos + static_cast<int64_t>(count)) >= total;
+            float dtOut = static_cast<float>(count) / static_cast<float>(sr * tempo);
+            float driftSt = offDrift.advance(dtOut, p.driftDepth, p.driftSpeed);
+            double effPitch = std::clamp(static_cast<double>(p.pitchSemitones + driftSt), -26.0, 26.0);
+            rb.setPitchScale(std::pow(2.0, effPitch / 12.0));
+
+            const float* inPtrs[2] = { master_.left.data() + pos, master_.right.data() + pos };
+            rb.process(inPtrs, count, isFinal);
+            while (rb.available() > 0) {
+                size_t toRead = std::min<size_t>(kSubBlock, static_cast<size_t>(rb.available()));
+                float* outPtrs[2] = { oL.data(), oR.data() };
+                size_t got = rb.retrieve(outPtrs, toRead);
+                if (got == 0) break;
+                rendered.left.insert(rendered.left.end(), oL.begin(), oL.begin() + got);
+                rendered.right.insert(rendered.right.end(), oR.begin(), oR.begin() + got);
+            }
+            exportProgress_.store(0.60f * (static_cast<float>(pos + count) / total));
+        }
     } else {
+        // Exact 2-pass offline Rubber Band R3
         RB rb(sr, 2, buildRubberBandOptions(p, true), 1.0 / tempo, pitchScale);
         rb.setFormantScale(formantScale);
         rb.setExpectedInputDuration(static_cast<size_t>(total));
@@ -787,7 +993,7 @@ bool AudioEngine::exportOffline(
             size_t count = static_cast<size_t>(std::min<int64_t>(kBlock, total - pos));
             const float* inPtrs[2] = { master_.left.data() + pos, master_.right.data() + pos };
             rb.study(inPtrs, count, (pos + static_cast<int64_t>(count)) >= total);
-            exportProgress_.store(0.25f * (static_cast<float>(pos + count) / total));
+            exportProgress_.store(0.22f * (static_cast<float>(pos + count) / total));
         }
 
         std::vector<float> oL(kBlock), oR(kBlock);
@@ -800,24 +1006,64 @@ bool AudioEngine::exportOffline(
                 size_t toRead = std::min<size_t>(kBlock, static_cast<size_t>(rb.available()));
                 float* outPtrs[2] = { oL.data(), oR.data() };
                 size_t got = rb.retrieve(outPtrs, toRead);
+                if (got == 0) break;
                 rendered.left.insert(rendered.left.end(), oL.begin(), oL.begin() + got);
                 rendered.right.insert(rendered.right.end(), oR.begin(), oR.begin() + got);
             }
-            exportProgress_.store(0.25f + 0.40f * (static_cast<float>(pos + count) / total));
+            exportProgress_.store(0.22f + 0.38f * (static_cast<float>(pos + count) / total));
         }
     }
 
     if (exportCancel_.load()) { outError = "Отменено"; return false; }
 
-    // Apply post-FX (frequency shift, stereo FDN reverb/smear, drift pan, gain)
+    // Apply post-FX (3-band or parametric pitch curve, frequency shift, stereo FDN reverb, gain)
     if (!p.bypass) {
-        const float effRevMix = std::clamp(std::max(p.reverbMix, p.smear * 0.85f), 0.0f, 0.95f);
-        const float effRevRoom = std::clamp(std::max(p.reverbRoom, 0.45f + p.smear * 0.48f), 0.1f, 0.96f);
-        const float effRevDamp = std::clamp(std::max(p.reverbDamp, 0.25f + p.smear * 0.55f), 0.05f, 0.95f);
+        if (mbActive && !rendered.empty()) {
+            MultibandPitchShifter mb;
+            mb.prepare(sr, true); // high quality presetDefault for offline
+            size_t lat = static_cast<size_t>(std::max(0, mb.totalLatency()));
+            if (lat > 0) {
+                rendered.left.insert(rendered.left.end(), lat, 0.0f);
+                rendered.right.insert(rendered.right.end(), lat, 0.0f);
+            }
+            int64_t n = rendered.frames();
+            for (int64_t i = 0; i < n; i += kSubBlock) {
+                if (exportCancel_.load()) { outError = "Отменено"; return false; }
+                int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
+                mb.processBlock(
+                    rendered.left.data() + i, rendered.right.data() + i, count,
+                    p.bandLowSt, p.bandMidSt, p.bandHighSt, true
+                );
+                exportProgress_.store(0.60f + 0.08f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
+            }
+            if (lat > 0 && rendered.left.size() > lat) {
+                rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));
+                rendered.right.erase(rendered.right.begin(), rendered.right.begin() + static_cast<ptrdiff_t>(lat));
+            }
+        } else if (curveActive && !rendered.empty()) {
+            SpectralPitchWarper warper;
+            warper.prepare(sr, 512); // 87.5% overlap for offline quality
+            warper.setTargetCurve(curve, true);
+            size_t lat = static_cast<size_t>(std::max(0, warper.totalLatency()));
+            if (lat > 0) {
+                rendered.left.insert(rendered.left.end(), lat, 0.0f);
+                rendered.right.insert(rendered.right.end(), lat, 0.0f);
+            }
+            int64_t n = rendered.frames();
+            for (int64_t i = 0; i < n; i += kSubBlock) {
+                if (exportCancel_.load()) { outError = "Отменено"; return false; }
+                int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
+                warper.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, true);
+                exportProgress_.store(0.60f + 0.08f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
+            }
+            if (lat > 0 && rendered.left.size() > lat) {
+                rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));
+                rendered.right.erase(rendered.right.begin(), rendered.right.begin() + static_cast<ptrdiff_t>(lat));
+            }
+        }
 
-        // Append tail so reverb/smear doesn't cut off abruptly at the end
-        if (effRevMix > 0.01f || p.smear > 0.01f) {
-            float tailSec = 1.0f + effRevRoom * 3.5f;
+        if (p.reverbMix > 0.01f) {
+            float tailSec = 1.0f + p.reverbRoom * 3.5f;
             size_t tailFrames = static_cast<size_t>(tailSec * static_cast<float>(sr));
             rendered.left.insert(rendered.left.end(), tailFrames, 0.0f);
             rendered.right.insert(rendered.right.end(), tailFrames, 0.0f);
@@ -825,28 +1071,18 @@ bool AudioEngine::exportOffline(
 
         FrequencyShifter fs;
         fs.prepare(sr);
-        FdnSmearReverb rev;
+        FdnReverb rev;
         rev.prepare(sr);
-        OrganicDrift dr;
-        dr.reset();
 
         float gain = dbToLinear(p.gainDb);
         int64_t n = rendered.frames();
-        const float dtSub = static_cast<float>(kSubBlock) / static_cast<float>(sr);
-        OrganicDrift::Values dv{};
-
         for (int64_t i = 0; i < n; ++i) {
-            if ((i & (kSubBlock - 1)) == 0) {
-                dv = dr.advance(dtSub, p.drift);
-            }
             float l = rendered.left[static_cast<size_t>(i)];
             float r = rendered.right[static_cast<size_t>(i)];
-            fs.processStereo(l, r, p.freqShiftHz + dv.freqHz);
-            rev.processStereo(l, r, effRevMix, effRevRoom, effRevDamp, p.smear);
-            float panL = 1.0f - std::max(0.0f, dv.pan);
-            float panR = 1.0f + std::min(0.0f, dv.pan);
-            rendered.left[static_cast<size_t>(i)] = l * gain * panL;
-            rendered.right[static_cast<size_t>(i)] = r * gain * panR;
+            fs.processStereo(l, r, p.freqShiftHz);
+            rev.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
+            rendered.left[static_cast<size_t>(i)] = l * gain;
+            rendered.right[static_cast<size_t>(i)] = r * gain;
         }
     }
 

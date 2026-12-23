@@ -1,12 +1,73 @@
 package com.pitchmaster.pro
 
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 
 enum class AudioEngineType(val id: Int, val label: String, val desc: String) {
     RUBBERBAND_R3(0, "Rubber Band R3", "Высокая точность (2-проходный экспорт)"),
-    RUBBERBAND_R2(1, "Rubber Band R2", "Классический, ручные настройки фазы и атак"),
     SIGNALSMITH(2, "Signalsmith", "Мягкий звук, настройка перекрытия и формант"),
     TAPE_SINC(3, "Tape (Sinc)", "Синхронно со скоростью (как плёнка), без фазовых искажений")
+}
+
+enum class PitchModMode(val id: Int, val label: String) {
+    OFF(0, "Выкл"),
+    RANDOM(1, "Случайный"),
+    MULTIBAND(2, "3 полосы"),
+    CURVE(3, "Кривая")
+}
+
+enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
+    LOW_SHELF(0, "Полка ↓", "Low shelf"),
+    BELL(1, "Колокол", "Bell"),
+    HIGH_SHELF(2, "Полка ↑", "High shelf");
+
+    fun next(): CurveFilterType = entries[(ordinal + 1) % entries.size]
+}
+
+data class PitchCurveNode(
+    val enabled: Boolean = true,
+    val type: CurveFilterType = CurveFilterType.BELL,
+    val freqHz: Float = 500f,
+    val gainSt: Float = 0f,
+    val q: Float = 0.71f
+)
+
+fun defaultPitchCurveNodes(): List<PitchCurveNode> = listOf(
+    PitchCurveNode(true, CurveFilterType.LOW_SHELF, 63f, 0f, 0.71f),
+    PitchCurveNode(true, CurveFilterType.BELL, 160f, 0f, 0.71f),
+    PitchCurveNode(true, CurveFilterType.BELL, 500f, 0f, 0.71f),
+    PitchCurveNode(true, CurveFilterType.BELL, 1500f, 0f, 0.71f),
+    PitchCurveNode(true, CurveFilterType.BELL, 4000f, 0f, 0.71f),
+    PitchCurveNode(true, CurveFilterType.HIGH_SHELF, 10000f, 0f, 0.71f)
+)
+
+fun evalSingleCurveNode(freqHz: Double, node: PitchCurveNode): Double {
+    if (!node.enabled || abs(node.gainSt) < 1e-5f) return 0.0
+    val f = freqHz.coerceAtLeast(1.0)
+    val fc = node.freqHz.toDouble().coerceIn(20.0, 20000.0)
+    val q = node.q.toDouble().coerceIn(0.15, 8.0)
+    val g = node.gainSt.toDouble()
+    return when (node.type) {
+        CurveFilterType.BELL -> {
+            val s = (f / fc - fc / f) * q
+            g / (1.0 + s * s)
+        }
+        CurveFilterType.LOW_SHELF -> {
+            val x = (2.8 * q * ln(f / fc)).coerceIn(-40.0, 40.0)
+            g / (1.0 + exp(x))
+        }
+        CurveFilterType.HIGH_SHELF -> {
+            val x = (-2.8 * q * ln(f / fc)).coerceIn(-40.0, 40.0)
+            g / (1.0 + exp(x))
+        }
+    }
+}
+
+fun evalPitchCurve(freqHz: Double, nodes: List<PitchCurveNode>): Double {
+    var sum = 0.0
+    for (n in nodes) sum += evalSingleCurveNode(freqHz, n)
+    return sum.coerceIn(-24.0, 24.0)
 }
 
 enum class DitherOption(val id: Int, val label: String) {
@@ -65,15 +126,11 @@ data class DspState(
     val pitchSemitones: Float = 0f,
     val tempoPercent: Float = 100f,
     val linkPitchTempo: Boolean = false,
-    val autoTapeWhenLinked: Boolean = true,
     val preserveFormants: Boolean = false,
     val formantSemitones: Float = 0f,
-    // Expert RB
-    val transients: Int = 0,
-    val phase: Int = 0,
+    // Expert R3
     val window: Int = 0,
     val channelsMode: Int = 0,
-    val detector: Int = 0,
     // Expert Signalsmith
     val signalsmithMode: Int = 0,
     // FX
@@ -84,10 +141,15 @@ data class DspState(
     val limiterEnabled: Boolean = true,
     val limiterCeilingDb: Float = -0.3f,
     val bypass: Boolean = false,
-    // Creative macro parameters
-    val smear: Float = 0f,
+    // Frequency shift & Pitch modulation
     val freqShiftHz: Float = 0f,
-    val drift: Float = 0f
+    val pitchModMode: PitchModMode = PitchModMode.OFF,
+    val driftDepth: Float = 0.6f,
+    val driftSpeed: Float = 0.45f,
+    val bandLowSt: Float = 0f,
+    val bandMidSt: Float = 0f,
+    val bandHighSt: Float = 0f,
+    val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes()
 )
 
 data class UserPreset(
@@ -107,15 +169,27 @@ data class ExportSettings(
 enum class WarningLevel { OK, INFO, WARN }
 data class QualityNotice(val level: WarningLevel, val text: String)
 
+fun resolveExportSampleRate(format: ExportFormat, targetOrSourceSr: Int): Int {
+    if (targetOrSourceSr <= 0) return targetOrSourceSr
+    return when (format) {
+        ExportFormat.OGG_OPUS -> {
+            if (targetOrSourceSr in listOf(8000, 12000, 16000, 24000, 48000)) targetOrSourceSr else 48000
+        }
+        ExportFormat.M4A_AAC -> {
+            if (targetOrSourceSr > 48000) {
+                if (targetOrSourceSr % 44100 == 0) 44100 else 48000
+            } else targetOrSourceSr
+        }
+        else -> targetOrSourceSr
+    }
+}
+
 object QualityAnalyzer {
     fun analyze(source: TrackInfo, settings: ExportSettings): List<QualityNotice> {
         val list = mutableListOf<QualityNotice>()
         val fmt = settings.format
-        val effSr = when {
-            fmt == ExportFormat.OGG_OPUS && (if (settings.targetSampleRate == 0) source.sampleRate else settings.targetSampleRate) !in listOf(8000, 12000, 16000, 24000, 48000) -> 48000
-            settings.targetSampleRate > 0 -> settings.targetSampleRate
-            else -> source.sampleRate
-        }
+        val rawSr = if (settings.targetSampleRate > 0) settings.targetSampleRate else source.sampleRate
+        val effSr = resolveExportSampleRate(fmt, rawSr)
 
         when {
             source.isLossy && fmt.isLossy -> list.add(
@@ -146,8 +220,10 @@ object QualityAnalyzer {
         }
 
         if (source.sampleRate > 0 && effSr != source.sampleRate) {
-            if (fmt == ExportFormat.OGG_OPUS && settings.targetSampleRate == 0) {
-                list.add(QualityNotice(WarningLevel.INFO, "Opus требует 48 kHz: будет выполнена передискретизация ${source.sampleRate} → 48000 Hz (Kaiser-Sinc 128-tap)."))
+            if (fmt == ExportFormat.OGG_OPUS && effSr != rawSr) {
+                list.add(QualityNotice(WarningLevel.INFO, "Opus не поддерживает $rawSr Hz: будет выполнена передискретизация ${source.sampleRate} → $effSr Hz (Kaiser-Sinc 128-tap)."))
+            } else if (fmt == ExportFormat.M4A_AAC && effSr != rawSr) {
+                list.add(QualityNotice(WarningLevel.INFO, "AAC-LC на Android ограничен 48 kHz: будет выполнена передискретизация ${source.sampleRate} → $effSr Hz (Kaiser-Sinc 128-tap)."))
             } else if (effSr > source.sampleRate) {
                 list.add(QualityNotice(WarningLevel.INFO, "Повышение частоты (${source.sampleRate} → $effSr Hz) не добавит новых деталей, только увеличит размер файла. Лучше оставить «Оригинал»."))
             } else {

@@ -30,11 +30,8 @@ object NativeAudioBridge {
         tempo: Float,
         preserveFormants: Boolean,
         formantShift: Float,
-        transients: Int,
-        phase: Int,
         window: Int,
         channelsMode: Int,
-        detector: Int,
         ssMode: Int,
         revMix: Float,
         revRoom: Float,
@@ -43,10 +40,16 @@ object NativeAudioBridge {
         limiterEnabled: Boolean,
         ceilingDb: Float,
         bypass: Boolean,
-        smear: Float,
         freqShiftHz: Float,
-        drift: Float
+        pitchModMode: Int,
+        driftDepth: Float,
+        driftSpeed: Float,
+        bandLowSt: Float,
+        bandMidSt: Float,
+        bandHighSt: Float
     )
+
+    external fun nativeUpdatePitchCurve(packed: FloatArray)
 
     external fun nativeStartLiveRecord(wavPath: String): String
     external fun nativeStopLiveRecord()
