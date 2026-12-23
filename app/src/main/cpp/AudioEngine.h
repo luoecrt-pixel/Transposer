@@ -5,6 +5,7 @@
 #include "rubberband/RubberBandStretcher.h"
 #include "signalsmith-stretch.h"
 #include <oboe/Oboe.h>
+
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -27,10 +28,14 @@ public:
     void setPlaying(bool play);
     bool isPlaying() const { return playing_.load(); }
     void seekToFrame(int64_t frame);
-    int64_t getCurrentFrame() const { return static_cast<int64_t>(readPos_.load()); }
-    int64_t getTotalFrames() const { return master_.frames(); }
+    int64_t getCurrentFrame() const {
+        int64_t ps = pendingSeek_.load();
+        return (ps >= 0) ? ps : static_cast<int64_t>(readPos_.load());
+    }
+    int64_t getTotalFrames() const { return totalFrames_.load(); }
     AudioTrackInfo getTrackInfo() const { return trackInfo_; }
     std::vector<float> getWaveformPeaks(int numBins) const;
+
     void setLoop(bool enabled, int64_t startFrame, int64_t endFrame);
     void updateParams(const DspParams& newParams);
 
@@ -39,7 +44,6 @@ public:
         const ExportConfig& config,
         std::string& outError
     );
-
     float getExportProgress() const { return exportProgress_.load(); }
     void cancelExport() { exportCancel_.store(true); }
 
@@ -50,23 +54,56 @@ public:
     ) override;
 
 private:
+    using RB = RubberBand::RubberBandStretcher;
+    using SS = signalsmith::stretch::SignalsmithStretch<float>;
+
     void openStream(int sampleRate);
     void closeStream();
-    void rebuildStretchersLocked(const DspParams& p);
-    static RubberBand::RubberBandStretcher::Options buildRubberBandOptions(const DspParams& p, bool offline);
+    void triggerFadeIn(int sampleRate);
+
+    static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
+    static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
+    static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
+    static std::unique_ptr<SS> createSignalsmith(int sampleRate, const DspParams& p);
 
     std::shared_ptr<oboe::AudioStream> stream_;
     AudioBufferStereo master_;
     AudioTrackInfo trackInfo_;
+    std::atomic<int> masterSampleRate_{0};
+    std::atomic<int64_t> totalFrames_{0};
 
     std::mutex dspMutex_;
     std::mutex paramMutex_;
     DspParams activeParams_;
     DspParams pendingParams_;
+    DspParams lastBuiltParams_;
     bool paramsDirty_ = false;
 
-    std::unique_ptr<RubberBand::RubberBandStretcher> rb_;
-    std::unique_ptr<signalsmith::stretch::SignalsmithStretch<float>> ss_;
+    // Active stretchers (owned by audio thread while stream is active)
+    std::unique_ptr<RB> rb_;
+    std::unique_ptr<SS> ss_;
+
+    // Off-thread staged & retired stretchers (never allocated/freed on audio thread)
+    std::unique_ptr<RB> stagedRb_;
+    std::unique_ptr<SS> stagedSs_;
+    std::unique_ptr<RB> retiredRb_;
+    std::unique_ptr<SS> retiredSs_;
+    bool stagedReady_ = false;
+
+    // Real-time smoothed parameters
+    float smoothedPitch_ = 0.0f;
+    float smoothedTempo_ = 1.0f;
+    float smoothedGainDb_ = 0.0f;
+    float lastAppliedPitch_ = 999.0f;
+    float lastAppliedTempo_ = -1.0f;
+    float lastAppliedFormant_ = 999.0f;
+    bool lastAppliedPreserve_ = false;
+
+    // Short fade-in envelope to prevent clicks on seek/start/bypass/switch
+    float fadeGain_ = 0.0f;
+    float fadeStep_ = 0.002f;
+    std::atomic<bool> pendingFadeIn_{true};
+    std::atomic<int64_t> pendingSeek_{-1};
 
     SimpleReverb reverb_;
     PeakLimiter limiter_;
@@ -82,6 +119,6 @@ private:
     std::atomic<float> exportProgress_{0.0f};
     std::atomic<bool> exportCancel_{false};
 
-    // Scratch buffers for real-time callback
+    // Pre-allocated scratch buffers for real-time callback (no resize on audio thread)
     std::vector<float> inL_, inR_, outL_, outR_;
 };
