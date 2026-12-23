@@ -271,7 +271,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
             // Built-in presets
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PresetChip("Сброс") { vm.applyPreset("reset") }
-                PresetChip("Призрак (−12 ф)") { vm.applyPreset("ghost") }
                 PresetChip("Глубокий фон") { vm.applyPreset("deep_blur") }
                 PresetChip("Сдвиг +1,8 Гц") { vm.applyPreset("detune_hz") }
                 PresetChip("Slowed + Reverb") { vm.applyPreset("slowed") }

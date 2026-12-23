@@ -282,12 +282,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun applyPreset(name: String) {
         val next = when (name) {
             "reset" -> DspState()
-            "ghost" -> DspState(
-                engine = AudioEngineType.SIGNALSMITH,
-                signalsmithMode = 2, // Fast
-                preserveFormants = true,
-                formantSemitones = -12f
-            )
             "deep_blur" -> DspState(
                 engine = AudioEngineType.SIGNALSMITH,
                 signalsmithMode = 0,
