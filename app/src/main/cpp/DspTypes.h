@@ -6,6 +6,7 @@
 #include <vector>
 
 static constexpr int kCurveNodeCount = 6;
+static constexpr int kTopoPointCount = 50;
 static constexpr int kSpectrumBands = 64;
 
 enum class EngineType : int {
@@ -26,13 +27,6 @@ enum class FutureMode : int {
     SHADOW = 1,
     BREATH = 2,
     BOTH = 3
-};
-
-enum class GhostMode : int {
-    OFF = 0,
-    PITCH = 1,
-    FREQ = 2,
-    SQUEEZE = 3
 };
 
 enum class DitherMode : int {
@@ -58,6 +52,13 @@ struct PitchCurveNode {
 };
 
 using PitchCurveArray = std::array<PitchCurveNode, kCurveNodeCount>;
+using TopoCurveArray = std::array<float, kTopoPointCount>;
+
+inline TopoCurveArray makeDefaultTopoCurve() {
+    TopoCurveArray a{};
+    a.fill(0.0f);
+    return a;
+}
 
 inline PitchCurveArray makeDefaultPitchCurve() {
     return PitchCurveArray{{
@@ -102,7 +103,10 @@ struct DspParams {
     float bandMidSt = 0.0f;    // -12..+12 semitones (300 Hz .. 3 kHz)
     float bandHighSt = 0.0f;   // -12..+12 semitones (> 3 kHz)
 
-    float curveDepth = 1.0f;   // 0..1.0 scale factor for parametric curve shifts
+    float curveDepth = 1.0f;   // 0..1.0 scale factor for parametric/topo curve shifts
+    bool curveTopoMode = false; // false = 6 nodes, true = 50-band topological canvas
+    float curveTopoPhase = 0.0f; // 0..1.0 cyclic rotation around log-frequency axis
+    bool curveTopoMobius = false; // flip sign when crossing wrap boundary
 
     // HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
     float hpssAmount = 0.0f;
@@ -111,15 +115,11 @@ struct DspParams {
     int futureMode = 0;           // FutureMode: 0=Off, 1=Shadow, 2=Breath, 3=Both
     float futureAmount = 0.0f;    // 0..1.0
     float futureHorizonMs = 350.0f; // 50..1500 ms
+    float futureBrightnessHz = 2400.0f; // 300..12000 Hz shadow lowpass cutoff
 
-    // Spectral gravity (crystallization toward dominant peaks)
+    // Harmonic spectral gravity (crystallization toward 1..3 fundamental overtone series)
     float gravityAmount = 0.0f;   // 0..1.0
-    int gravityCenters = 8;       // 2..16
-
-    // Ghost drummer (hidden HPSS beats deform the harmonic body)
-    int ghostMode = 0;            // GhostMode: 0=Off, 1=Pitch, 2=Freq, 3=Squeeze
-    float ghostAmount = 0.0f;     // 0..1.0
-    bool ghostMuteDrums = true;
+    int gravityRoots = 2;         // 1..3 fundamental tones
 };
 
 struct AudioTrackInfo {

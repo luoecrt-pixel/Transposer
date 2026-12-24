@@ -49,17 +49,19 @@ object NativeAudioBridge {
         bandHighSt: Float,
         hpssAmount: Float,
         curveDepth: Float,
+        curveTopoMode: Boolean,
+        curveTopoPhase: Float,
+        curveTopoMobius: Boolean,
         futureMode: Int,
         futureAmount: Float,
         futureHorizonMs: Float,
+        futureBrightnessHz: Float,
         gravityAmount: Float,
-        gravityCenters: Int,
-        ghostMode: Int,
-        ghostAmount: Float,
-        ghostMuteDrums: Boolean
+        gravityRoots: Int
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)
+    external fun nativeUpdateTopoCurve(values: FloatArray)
     external fun nativeGetSpectrum(): FloatArray
 
     external fun nativeStartLiveRecord(wavPath: String): String

@@ -308,6 +308,35 @@ public:
         return false;
     }
 
+    static inline bool isTopoActive(const TopoCurveArray& topo) {
+        for (int i = 0; i < kTopoPointCount; ++i) {
+            if (std::abs(topo[static_cast<size_t>(i)]) > 0.005f) return true;
+        }
+        return false;
+    }
+
+    static inline float evalTopoAt(float frac, const TopoCurveArray& topo, float phase, bool mobius) {
+        float u = std::clamp(frac, 0.0f, 1.0f) - phase;
+        float wrapsF = std::floor(u);
+        int wraps = static_cast<int>(wrapsF);
+        float uw = u - wrapsF; // [0, 1)
+        float baseSign = (mobius && ((wraps & 1) != 0)) ? -1.0f : 1.0f;
+
+        float pos = uw * static_cast<float>(kTopoPointCount);
+        int i0 = static_cast<int>(pos) % kTopoPointCount;
+        if (i0 < 0) i0 += kTopoPointCount;
+        int i1 = i0 + 1;
+        float s1 = 1.0f;
+        if (i1 >= kTopoPointCount) {
+            i1 = 0;
+            if (mobius) s1 = -1.0f;
+        }
+        float f = pos - std::floor(pos);
+        float v0 = topo[static_cast<size_t>(i0)];
+        float v1 = topo[static_cast<size_t>(i1)] * s1;
+        return std::clamp((v0 + (v1 - v0) * f) * baseSign, -24.0f, 24.0f);
+    }
+
     static inline float evalCurveAt(float freqHz, float logFreq, const PitchCurveArray& nodes) {
         double sum = 0.0;
         double f = std::max(1.0, static_cast<double>(freqHz));
@@ -373,10 +402,15 @@ public:
 
         binFreq_.resize(kHalf + 1);
         logBinFreq_.resize(kHalf + 1);
+        binLogFrac_.resize(kHalf + 1);
+        const float logMin = std::log(20.0f);
+        const float invLogSpan = 1.0f / (std::log(20000.0f) - logMin);
         for (int k = 0; k <= kHalf; ++k) {
             float f = std::max(1.0f, static_cast<float>(k) * binHz_);
             binFreq_[k] = f;
-            logBinFreq_[k] = std::log(f);
+            float lf = std::log(f);
+            logBinFreq_[k] = lf;
+            binLogFrac_[k] = std::clamp((lf - logMin) * invLogSpan, 0.0f, 1.0f);
         }
 
         targetShift_.assign(kHalf + 1, 0.0f);
@@ -433,6 +467,24 @@ public:
         if (!prepared_) return;
         for (int k = 1; k < kHalf; ++k) {
             targetShift_[k] = evalCurveAt(binFreq_[k], logBinFreq_[k], nodes);
+        }
+        targetShift_[0] = 0.0f;
+        targetShift_[kHalf] = 0.0f;
+        if (immediate) {
+            for (int k = 0; k <= kHalf; ++k) {
+                currentShift_[k] = targetShift_[k] * lastDepth_;
+            }
+            rebuildRatios();
+            curveTableDirty_ = false;
+        } else {
+            curveTableDirty_ = true;
+        }
+    }
+
+    void setTargetTopoCurve(const TopoCurveArray& topo, float phase, bool mobius, bool immediate = false) {
+        if (!prepared_) return;
+        for (int k = 1; k < kHalf; ++k) {
+            targetShift_[k] = evalTopoAt(binLogFrac_[k], topo, phase, mobius);
         }
         targetShift_[0] = 0.0f;
         targetShift_[kHalf] = 0.0f;
@@ -661,7 +713,7 @@ private:
     float colaGain_ = 0.6666667f;
     float smoothAlpha_ = 0.4f;
 
-    std::vector<float> window_, twRe_, twIm_, binFreq_, logBinFreq_;
+    std::vector<float> window_, twRe_, twIm_, binFreq_, logBinFreq_, binLogFrac_;
     std::vector<int> bitRev_;
     void rebuildRatios() {
         currentRatio_[0] = 1.0f;
@@ -838,9 +890,6 @@ public:
         fftRe_.assign(static_cast<size_t>(fftSize_), 0.0f);
         fftIm_.assign(static_cast<size_t>(fftSize_), 0.0f);
         mask_.assign(static_cast<size_t>(bins_), 1.0f);
-        const float fSr = static_cast<float>(sr);
-        ghostAtk_ = std::exp(-1.0f / std::max(1.0f, 0.004f * fSr));
-        ghostRel_ = std::exp(-1.0f / std::max(1.0f, 0.160f * fSr));
         prepared_ = true;
         reset();
     }
@@ -858,39 +907,23 @@ public:
         fifoPos_ = fftSize_ - hop_;
         outPos_ = 0;
         writeIdx_ = 0;
-        avgPercRms_ = 0.0f;
-        ghostEnv_ = 0.0f;
-        ghostTarget_ = 0.0f;
-        for (int i = 0; i < kGhostDelayHops; ++i) ghostDelay_[i] = 0.0f;
-        ghostDelayPos_ = 0;
-        warmupHops_ = kTimeMed;
     }
 
     int totalLatency() const {
         return prepared_ ? (fftSize_ + kTimeHalf * hop_) : 0;
     }
 
-    void processBlock(
-        float* l, float* r, int32_t numFrames, float amount,
-        float* outGhostEnv = nullptr, float ghostMute = 0.0f
-    ) {
+    void processBlock(float* l, float* r, int32_t numFrames, float amount) {
         if (!prepared_ || numFrames <= 0) return;
-        const bool needGhost = (outGhostEnv != nullptr);
-        const float mute = std::clamp(ghostMute, 0.0f, 1.0f);
         for (int32_t i = 0; i < numFrames; ++i) {
             inFifo_[0][static_cast<size_t>(fifoPos_)] = l[i];
             inFifo_[1][static_cast<size_t>(fifoPos_)] = r[i];
             l[i] = outQueue_[0][static_cast<size_t>(outPos_)];
             r[i] = outQueue_[1][static_cast<size_t>(outPos_)];
-            if (needGhost) {
-                const float c = (ghostTarget_ > ghostEnv_) ? ghostAtk_ : ghostRel_;
-                ghostEnv_ = ghostTarget_ + c * (ghostEnv_ - ghostTarget_);
-                outGhostEnv[i] = ghostEnv_;
-            }
             ++fifoPos_;
             ++outPos_;
             if (fifoPos_ >= fftSize_) {
-                processHop(amount, needGhost, mute);
+                processHop(amount);
                 for (int c = 0; c < 2; ++c) {
                     std::memmove(
                         inFifo_[c].data(),
@@ -964,7 +997,7 @@ private:
         }
     }
 
-    void processHop(float amount, bool needGhost, float ghostMute) {
+    void processHop(float amount) {
         const size_t wOff = static_cast<size_t>(writeIdx_ * bins_);
         for (int c = 0; c < 2; ++c) {
             for (int i = 0; i < fftSize_; ++i) {
@@ -989,19 +1022,14 @@ private:
         writeIdx_ = (writeIdx_ + 1) % kTimeMed;
 
         const float amt = std::clamp(amount, -1.0f, 1.0f);
-        if (std::abs(amt) < 1e-4f && !needGhost && ghostMute < 1e-4f) {
+        if (std::abs(amt) < 1e-4f) {
             std::fill(mask_.begin(), mask_.end(), 1.0f);
-            ghostTarget_ = 0.0f;
         } else {
             // Margin-based Wiener masking (p=4) protects synths/vocals from bleeding into percussion.
             // When boosting, duck harmonic body slightly so the peak limiter preserves drum punch.
-            float percGain = (amt < 0.0f)
+            const float percGain = (amt < 0.0f)
                 ? std::pow(std::max(0.0f, 1.0f + amt), 1.85f)
                 : (1.0f + amt * 2.6f);
-            if (ghostMute > 1e-4f) {
-                const float keep = 1.0f - ghostMute;
-                percGain *= keep * keep;
-            }
             const float harmGain = (amt < 0.0f) ? 1.0f : (1.0f - 0.58f * amt);
             const float autoComp = (amt < 0.0f) ? 1.0f : (1.0f / (1.0f + 0.55f * amt));
             const float beta = (amt < 0.0f) ? 1.25f : 1.40f;
@@ -1010,8 +1038,6 @@ private:
             float tBuf[kTimeMed];
             float fBuf[kFreqMed];
             const float* midMag = magRing_.data() + mOff;
-            double percEnergy = 0.0;
-            double harmEnergy = 0.0;
 
             for (int k = 0; k < bins_; ++k) {
                 for (int t = 0; t < kTimeMed; ++t) {
@@ -1031,33 +1057,6 @@ private:
                 const float p4 = p2 * p2;
                 const float maskP = p4 / (p4 + h4 * beta4 + 1e-18f);
                 mask_[static_cast<size_t>(k)] = ((1.0f - maskP) * harmGain + percGain * maskP) * autoComp;
-                if (needGhost) {
-                    const double e = static_cast<double>(midMag[k]) * static_cast<double>(midMag[k]);
-                    percEnergy += static_cast<double>(maskP) * e;
-                    harmEnergy += static_cast<double>(1.0f - maskP) * e;
-                }
-            }
-
-            if (needGhost) {
-                float rawHit = 0.0f;
-                if (warmupHops_ > 0) {
-                    --warmupHops_;
-                    const float percRms = static_cast<float>(std::sqrt(percEnergy));
-                    avgPercRms_ = std::max(avgPercRms_, percRms * 0.5f);
-                } else {
-                    const float percRms = static_cast<float>(std::sqrt(percEnergy));
-                    const float avgCoeff = (percRms > avgPercRms_) ? 0.045f : 0.015f;
-                    avgPercRms_ += (percRms - avgPercRms_) * avgCoeff;
-                    const float totalRms = static_cast<float>(std::sqrt(percEnergy + harmEnergy + 1e-12));
-                    const float rmsRatio = percRms / totalRms;
-                    const float crest = percRms / (avgPercRms_ + 0.02f * totalRms + 1e-5f);
-                    rawHit = std::clamp((crest - 1.15f) * 0.65f, 0.0f, 1.0f)
-                           * std::clamp((rmsRatio - 0.10f) * 3.6f, 0.0f, 1.0f);
-                }
-                // Delay by 2 hops to match the Hann window center emerging from outAccum_
-                ghostTarget_ = ghostDelay_[ghostDelayPos_];
-                ghostDelay_[ghostDelayPos_] = rawHit;
-                ghostDelayPos_ = (ghostDelayPos_ + 1) % kGhostDelayHops;
             }
         }
 
@@ -1098,16 +1097,6 @@ private:
     std::vector<int> bitRev_;
     std::vector<float> inFifo_[2], outAccum_[2], outQueue_[2];
     std::vector<float> stftRe_[2], stftIm_[2];
-    static constexpr int kGhostDelayHops = 2;
-    float ghostAtk_ = 0.99f;
-    float ghostRel_ = 0.999f;
-    float avgPercRms_ = 0.0f;
-    float ghostEnv_ = 0.0f;
-    float ghostTarget_ = 0.0f;
-    float ghostDelay_[kGhostDelayHops]{};
-    int ghostDelayPos_ = 0;
-    int warmupHops_ = 0;
-
     int fifoPos_ = 0;
     int outPos_ = 0;
     int writeIdx_ = 0;
@@ -1115,7 +1104,7 @@ private:
 
 // ---------------- Future Reader (Lookahead Shadow & Pre-Breath) ----------------
 // Peeks ahead in the already-decoded stereo buffer to generate:
-//  - Shadow: a velvety reverse-reverb wash of upcoming harmony
+//  - Shadow: a velvety reverse-reverb wash of upcoming harmony (adjustable brightness)
 //  - Breath: anticipation ducking that dips right before a loud hit arrives
 class FutureReader {
 public:
@@ -1124,11 +1113,9 @@ public:
     void prepare(int sampleRate) {
         sr_ = static_cast<double>(std::max(8000, sampleRate));
         const float scale = static_cast<float>(sr_ / 48000.0);
-        // 1-pole lowpass around 2.4 kHz to keep the forward shadow smooth and ghostly
-        constexpr double kTwoPi = 6.28318530717958647692;
-        lpCoeff_ = static_cast<float>(1.0 - std::exp(-kTwoPi * 2400.0 / sr_));
+        lastBrightnessHz_ = -1.0f;
+        updateBrightness(2400.0f);
 
-        // 2-stage stereo allpass diffuser to melt discrete taps into a continuous wash
         static constexpr int kApBaseL[2] = { 173, 359 };
         static constexpr int kApBaseR[2] = { 197, 389 };
         for (int s = 0; s < 2; ++s) {
@@ -1157,17 +1144,21 @@ public:
         breathGain_ = 1.0f;
     }
 
-    // Safe to call in-place when outL/outR alias src.left/src.right (only reads strictly future indices > pos)
     void processChunk(
         const AudioBufferStereo& src,
         double startPos, double rate0, double rateStep,
         bool loop, int64_t loopS, int64_t loopE,
         float* outL, float* outR, int32_t numFrames,
-        int mode, float amount, float horizonSec, float listeningTempo
+        int mode, float amount, float horizonSec, float listeningTempo,
+        float brightnessHz = 2400.0f
     ) {
         const float amt = std::clamp(amount, 0.0f, 1.0f);
         if (mode == static_cast<int>(FutureMode::OFF) || amt <= 1e-4f || numFrames <= 0 || src.empty()) {
             return;
+        }
+
+        if (std::abs(brightnessHz - lastBrightnessHz_) > 0.5f) {
+            updateBrightness(brightnessHz);
         }
 
         const bool doShadow = (mode == static_cast<int>(FutureMode::SHADOW) || mode == static_cast<int>(FutureMode::BOTH));
@@ -1178,7 +1169,6 @@ public:
         const float* srcL = src.left.data();
         const float* srcR = src.right.data();
 
-        // Irregular tap fractions in (0.06 .. 1.0], weighted exponentially stronger near the present
         static constexpr float kTapU[kShadowTaps] = {
             0.067f, 0.113f, 0.171f, 0.239f, 0.317f, 0.409f,
             0.503f, 0.607f, 0.709f, 0.811f, 0.907f, 0.991f
@@ -1187,7 +1177,7 @@ public:
             0.220f, 0.188f, 0.157f, 0.128f, 0.102f, 0.079f,
             0.060f, 0.044f, 0.032f, 0.023f, 0.017f, 0.012f
         };
-        constexpr float kNorm = 0.94f; // normalized sum of kTapW
+        constexpr float kNorm = 0.94f;
 
         const double tempoScale = std::clamp(static_cast<double>(listeningTempo), 0.25, 3.0);
         const double horizonFramesBase = std::max(8.0, static_cast<double>(horizonSec) * sr_ * tempoScale);
@@ -1207,7 +1197,6 @@ public:
             return buf[static_cast<size_t>(i0)] + (buf[static_cast<size_t>(i0 + 1)] - buf[static_cast<size_t>(i0)]) * f;
         };
 
-        // Block-rate anticipation scan for Breath (smooth, low CPU)
         float targetBreath = 1.0f;
         if (doBreath) {
             float curPk = 0.0f;
@@ -1215,7 +1204,6 @@ public:
                 curPk = std::max(curPk, std::max(std::abs(outL[i]), std::abs(outR[i])));
             }
             float cc = (curPk > curEnv_) ? curAtk_ : curRel_;
-            // Apply approx block-level smoothing
             float blockCc = std::pow(cc, static_cast<float>(numFrames));
             curEnv_ = curPk + blockCc * (curEnv_ - curPk);
 
@@ -1229,7 +1217,6 @@ public:
                 if (loop && fi >= effLoopE) fi = loopS + ((fi - loopS) % loopLen);
                 if (fi >= 0 && fi < total) {
                     float m = std::max(std::abs(srcL[static_cast<size_t>(fi)]), std::abs(srcR[static_cast<size_t>(fi)]));
-                    // Stronger weight closer to arrival so the dip peaks right before the hit
                     float w = 0.30f + 0.70f * (1.0f - u);
                     futWeighted = std::max(futWeighted, m * w);
                 }
@@ -1287,6 +1274,13 @@ public:
     }
 
 private:
+    void updateBrightness(float brightnessHz) {
+        constexpr double kTwoPi = 6.28318530717958647692;
+        double fc = std::clamp(static_cast<double>(brightnessHz), 200.0, sr_ * 0.45);
+        lpCoeff_ = static_cast<float>(1.0 - std::exp(-kTwoPi * fc / sr_));
+        lastBrightnessHz_ = brightnessHz;
+    }
+
     static inline float runAllpass(std::vector<float>& buf, size_t& idx, float in, float g) {
         float delayed = buf[idx];
         float out = -in * g + delayed;
@@ -1296,6 +1290,7 @@ private:
     }
 
     double sr_ = 48000.0;
+    float lastBrightnessHz_ = -1.0f;
     float lpCoeff_ = 0.25f;
     float lpStateL_ = 0.0f, lpStateR_ = 0.0f;
     std::vector<float> apL_[2], apR_[2];
@@ -1305,12 +1300,15 @@ private:
     float curEnv_ = 0.0f, futEnv_ = 0.0f, breathGain_ = 1.0f;
 };
 
-// ---------------- Spectral Gravity (Self-Organizing Crystallization) ----------------
-// Pulls every spectral bin gently toward the nearest dominant peak of the track itself.
-// Uses energy-preserving reassignment (sqrt(sum mag^2)) and joint-stereo attractor picking.
+// ---------------- Harmonic Spectral Gravity (Overtone Crystallization) ----------------
+// Tracks 1..3 slowly smoothed fundamental tones via Harmonic Summation Spectrum (HSS),
+// places attractors strictly on their natural overtones (f0, 2*f0, ..., 16*f0),
+// and pulls only tonal peaks (ignoring flat noise/percussion) with intact side-lobes.
 class SpectralGravity {
 public:
-    static constexpr int kMaxCenters = 16;
+    static constexpr int kMaxRoots = 3;
+    static constexpr int kMaxHarmonics = 16;
+    static constexpr int kMaxAttractors = kMaxRoots * kMaxHarmonics;
 
     void prepare(int sampleRate) {
         constexpr double kTwoPi = 6.28318530717958647692;
@@ -1324,6 +1322,11 @@ public:
         expPhase_ = static_cast<float>(kTwoPi * static_cast<double>(hop_) / static_cast<double>(fftSize_));
         twoPiHopOverSr_ = static_cast<float>(kTwoPi * static_cast<double>(hop_) / static_cast<double>(sr_));
         colaGain_ = (8.0f * static_cast<float>(hop_)) / (3.0f * static_cast<float>(fftSize_));
+
+        // Slow tracking (~250 ms) so attractors glide smoothly instead of jumping
+        float hopSec = static_cast<float>(hop_) / static_cast<float>(sr_);
+        smoothAlpha_ = 1.0f - std::exp(-hopSec / 0.250f);
+        rootGlideAlpha_ = 1.0f - std::exp(-hopSec / 0.140f);
 
         window_.resize(static_cast<size_t>(fftSize_));
         for (int i = 0; i < fftSize_; ++i) {
@@ -1348,12 +1351,6 @@ public:
             twIm_[static_cast<size_t>(i)] = static_cast<float>(std::sin(ang));
         }
 
-        binWeight_.resize(static_cast<size_t>(bins_));
-        for (int k = 0; k < bins_; ++k) {
-            float f = std::max(20.0f, static_cast<float>(k) * binHz_);
-            binWeight_[static_cast<size_t>(k)] = std::pow(f, 0.30f);
-        }
-
         for (int c = 0; c < 2; ++c) {
             inFifo_[c].assign(static_cast<size_t>(fftSize_), 0.0f);
             outAccum_[c].assign(static_cast<size_t>(fftSize_), 0.0f);
@@ -1366,6 +1363,9 @@ public:
             anaPhase_[c].assign(static_cast<size_t>(bins_), 0.0f);
         }
         smoothJoint_.assign(static_cast<size_t>(bins_), 0.0f);
+        instJoint_.assign(static_cast<size_t>(bins_), 0.0f);
+        tonal_.assign(static_cast<size_t>(bins_), 0.0f);
+        hssScore_.assign(static_cast<size_t>(bins_), 0.0f);
         fftRe_.assign(static_cast<size_t>(fftSize_), 0.0f);
         fftIm_.assign(static_cast<size_t>(fftSize_), 0.0f);
         synEnergy_.assign(static_cast<size_t>(bins_), 0.0f);
@@ -1387,16 +1387,18 @@ public:
             std::fill(prevSynPeak_[c].begin(), prevSynPeak_[c].end(), 0.0f);
         }
         std::fill(smoothJoint_.begin(), smoothJoint_.end(), 0.0f);
+        trackedCount_ = 0;
+        for (int r = 0; r < kMaxRoots; ++r) trackedLogF_[r] = 0.0f;
         fifoPos_ = fftSize_ - hop_;
         outReadPos_ = 0;
     }
 
     int totalLatency() const { return prepared_ ? fftSize_ : 0; }
 
-    void processBlock(float* l, float* r, int32_t numFrames, float amount, int numCenters) {
+    void processBlock(float* l, float* r, int32_t numFrames, float amount, int numRoots) {
         if (!prepared_ || numFrames <= 0) return;
         const float grav = std::clamp(amount, 0.0f, 1.0f);
-        const int centers = std::clamp(numCenters, 2, kMaxCenters);
+        const int roots = std::clamp(numRoots, 1, kMaxRoots);
 
         for (int32_t i = 0; i < numFrames; ++i) {
             inFifo_[0][static_cast<size_t>(fifoPos_)] = l[i];
@@ -1406,7 +1408,7 @@ public:
             ++fifoPos_;
             ++outReadPos_;
             if (fifoPos_ >= fftSize_) {
-                processStereoHop(grav, centers);
+                processStereoHop(grav, roots);
                 fifoPos_ = fftSize_ - hop_;
                 outReadPos_ = 0;
             }
@@ -1452,7 +1454,7 @@ private:
         }
     }
 
-    void processStereoHop(float grav, int maxCenters) {
+    void processStereoHop(float grav, int maxRoots) {
         const float* win = window_.data();
         const float invExp = 1.0f / expPhase_;
 
@@ -1485,87 +1487,182 @@ private:
             }
         }
 
-        // 2. Smooth joint stereo magnitude & pick top M well-separated attractors
-        struct Peak { float score; float logF; int bin; };
-        Peak top[kMaxCenters];
-        int topCount = 0;
-
+        // 2. Slow joint stereo magnitude + per-bin tonality prominence (protects noise/drums)
         for (int k = 0; k < bins_; ++k) {
             float ml = anaMag_[0][static_cast<size_t>(k)];
             float mr = anaMag_[1][static_cast<size_t>(k)];
             float jm = std::sqrt(ml * ml + mr * mr);
-            smoothJoint_[static_cast<size_t>(k)] += (jm - smoothJoint_[static_cast<size_t>(k)]) * 0.35f;
+            instJoint_[static_cast<size_t>(k)] = jm;
+            float prev = smoothJoint_[static_cast<size_t>(k)];
+            smoothJoint_[static_cast<size_t>(k)] = prev + (jm - prev) * smoothAlpha_;
         }
 
-        const int kMin = std::max(2, static_cast<int>(std::floor(35.0f * invBinHz_)));
-        const int kMax = std::min(half_ - 2, static_cast<int>(std::ceil(12000.0f * invBinHz_)));
-        for (int k = kMin; k <= kMax; ++k) {
-            float m = smoothJoint_[static_cast<size_t>(k)];
-            if (m <= 1e-6f) continue;
-            if (m <= smoothJoint_[static_cast<size_t>(k - 1)] || m < smoothJoint_[static_cast<size_t>(k + 1)]) continue;
-            float score = m * binWeight_[static_cast<size_t>(k)];
-            // Quadratic peak interpolation for smooth attractor pitch
-            float mL = smoothJoint_[static_cast<size_t>(k - 1)];
-            float mR = smoothJoint_[static_cast<size_t>(k + 1)];
-            float denom = (mL - 2.0f * m + mR);
-            float delta = (std::abs(denom) > 1e-12f) ? std::clamp(0.5f * (mL - mR) / denom, -0.5f, 0.5f) : 0.0f;
-            float fPeak = std::max(20.0f, (static_cast<float>(k) + delta) * binHz_);
-            float logF = std::log2(fPeak);
+        tonal_[0] = 0.0f;
+        tonal_[static_cast<size_t>(half_)] = 0.0f;
+        for (int k = 1; k < half_; ++k) {
+            float sum = 0.0f;
+            int cnt = 0;
+            for (int d = -6; d <= 6; ++d) {
+                if (std::abs(d) <= 1) continue;
+                int j = k + d;
+                if (j >= 1 && j < half_) {
+                    sum += smoothJoint_[static_cast<size_t>(j)];
+                    ++cnt;
+                }
+            }
+            float localAvg = (cnt > 0) ? (sum / static_cast<float>(cnt)) : 0.0f;
+            float prom = smoothJoint_[static_cast<size_t>(k)] / (localAvg + 1e-6f);
+            // Flat noise has prominence ~1.0; sustained tonal peaks sit well above 2.0
+            tonal_[static_cast<size_t>(k)] = std::clamp((prom - 1.55f) / 1.90f, 0.0f, 1.0f);
+        }
 
-            // Enforce ~0.8 semitone minimum pitch separation between attractors
-            int closeIdx = -1;
-            for (int t = 0; t < topCount; ++t) {
-                if (std::abs(top[t].logF - logF) < 0.066f) {
-                    closeIdx = t;
+        // 3. Harmonic Summation Spectrum (HSS) in [50..520 Hz] to detect 1..3 fundamental roots
+        const int kMin = std::max(3, static_cast<int>(std::floor(50.0f * invBinHz_)));
+        const int kMax = std::min(half_ / 2 - 2, static_cast<int>(std::ceil(520.0f * invBinHz_)));
+        for (int k = kMin - 1; k <= kMax + 1 && k < bins_; ++k) {
+            float s = 0.0f;
+            static constexpr float kHarmW[6] = { 1.0f, 0.65f, 0.48f, 0.36f, 0.28f, 0.22f };
+            for (int h = 1; h <= 6; ++h) {
+                int hk = k * h;
+                if (hk >= half_) break;
+                s += smoothJoint_[static_cast<size_t>(hk)] * (0.35f + 0.65f * tonal_[static_cast<size_t>(hk)]) * kHarmW[h - 1];
+            }
+            hssScore_[static_cast<size_t>(k)] = s;
+        }
+
+        struct Root { float score; float logF; };
+        Root found[kMaxRoots];
+        int foundCount = 0;
+        for (int k = kMin; k <= kMax; ++k) {
+            float s = hssScore_[static_cast<size_t>(k)];
+            if (s <= 1e-5f) continue;
+            if (s <= hssScore_[static_cast<size_t>(k - 1)] || s < hssScore_[static_cast<size_t>(k + 1)]) continue;
+            float sL = hssScore_[static_cast<size_t>(k - 1)];
+            float sR = hssScore_[static_cast<size_t>(k + 1)];
+            float denom = sL - 2.0f * s + sR;
+            float delta = (std::abs(denom) > 1e-12f) ? std::clamp(0.5f * (sL - sR) / denom, -0.5f, 0.5f) : 0.0f;
+            float f0 = std::max(40.0f, (static_cast<float>(k) + delta) * binHz_);
+            float logF = std::log2(f0);
+
+            // Skip duplicates within ~1.8 semitones OR same pitch class (octave modulo 1.0)
+            int conflict = -1;
+            for (int t = 0; t < foundCount; ++t) {
+                float dRaw = std::abs(found[t].logF - logF);
+                float dMod = std::fmod(dRaw, 1.0f);
+                dMod = std::min(dMod, 1.0f - dMod);
+                if (dRaw < 0.15f || dMod < 0.08f) {
+                    conflict = t;
                     break;
                 }
             }
-            if (closeIdx >= 0) {
-                if (score > top[closeIdx].score) top[closeIdx] = { score, logF, k };
-            } else if (topCount < maxCenters) {
-                top[topCount++] = { score, logF, k };
+            if (conflict >= 0) {
+                if (s > found[conflict].score) found[conflict] = { s, logF };
+            } else if (foundCount < maxRoots) {
+                found[foundCount++] = { s, logF };
             } else {
                 int minIdx = 0;
-                for (int t = 1; t < topCount; ++t) {
-                    if (top[t].score < top[minIdx].score) minIdx = t;
+                for (int t = 1; t < foundCount; ++t) {
+                    if (found[t].score < found[minIdx].score) minIdx = t;
                 }
-                if (score > top[minIdx].score) top[minIdx] = { score, logF, k };
+                if (s > found[minIdx].score) found[minIdx] = { s, logF };
             }
         }
 
-        // 3. Reassign each channel's bins toward the shared attractors (energy-preserving)
+        // Smooth tracked roots when close to previous frame to avoid abrupt pitch snaps
+        if (foundCount > 0) {
+            bool usedPrev[kMaxRoots]{};
+            float nextLog[kMaxRoots]{};
+            for (int i = 0; i < foundCount; ++i) {
+                int bestP = -1;
+                float bestD = 0.25f; // ~3 semitones glide lock
+                for (int p = 0; p < trackedCount_; ++p) {
+                    if (usedPrev[p]) continue;
+                    float d = std::abs(trackedLogF_[p] - found[i].logF);
+                    if (d < bestD) { bestD = d; bestP = p; }
+                }
+                if (bestP >= 0) {
+                    usedPrev[bestP] = true;
+                    nextLog[i] = trackedLogF_[bestP] + (found[i].logF - trackedLogF_[bestP]) * rootGlideAlpha_;
+                } else {
+                    nextLog[i] = found[i].logF;
+                }
+            }
+            trackedCount_ = foundCount;
+            for (int i = 0; i < foundCount; ++i) trackedLogF_[i] = nextLog[i];
+        }
+
+        // 4. Build sorted natural overtone attractors: h * f0 (h = 1..16)
+        const float maxAttrHz = std::min(12000.0f, static_cast<float>(sr_) * 0.5f - 200.0f);
+        float attrLog[kMaxAttractors];
+        int attrCount = 0;
+        for (int r = 0; r < trackedCount_; ++r) {
+            float f0 = std::exp2(trackedLogF_[r]);
+            for (int h = 1; h <= kMaxHarmonics; ++h) {
+                float fh = f0 * static_cast<float>(h);
+                if (fh > maxAttrHz) break;
+                if (attrCount < kMaxAttractors) attrLog[attrCount++] = std::log2(fh);
+            }
+        }
+        std::sort(attrLog, attrLog + attrCount);
+
+        // 5. Reassign each channel's tonal bins toward nearest overtone with intact side-lobes
         const float nyqLimit = static_cast<float>(sr_) * 0.5f - 10.0f;
         for (int c = 0; c < 2; ++c) {
             std::fill(synEnergy_.begin(), synEnergy_.end(), 0.0f);
             std::fill(synPeak_.begin(), synPeak_.end(), 0.0f);
             std::fill(synFreq_.begin(), synFreq_.end(), 0.0f);
 
+            const float* magArr = anaMag_[c].data();
+            const float* freqArr = anaFreq_[c].data();
+            const float* phArr = anaPhase_[c].data();
+            double inEnergySum = 0.0;
+
             for (int k = 1; k < half_; ++k) {
-                float mag = anaMag_[c][static_cast<size_t>(k)];
+                float mag = magArr[k];
                 if (mag <= 1e-8f) continue;
-                float fCur = anaFreq_[c][static_cast<size_t>(k)];
+                inEnergySum += static_cast<double>(mag) * static_cast<double>(mag);
+                float fCur = freqArr[k];
                 float fNew = fCur;
                 int kOut = k;
 
-                if (topCount > 0 && grav > 1e-4f && fCur >= 25.0f && fCur <= nyqLimit) {
-                    float logCur = std::log2(fCur);
-                    float bestDist = 1e9f;
-                    float bestLog = logCur;
-                    for (int t = 0; t < topCount; ++t) {
-                        float d = std::abs(top[t].logF - logCur);
-                        if (d < bestDist) { bestDist = d; bestLog = top[t].logF; }
+                if (attrCount > 0 && grav > 1e-4f && fCur >= 35.0f && fCur <= maxAttrHz) {
+                    // Find local peak in [k-1..k+1] so sinusoidal side-lobes move together cleanly
+                    int kPeak = k;
+                    if (magArr[k - 1] > magArr[kPeak]) kPeak = k - 1;
+                    if (magArr[k + 1] > magArr[kPeak]) kPeak = k + 1;
+                    float tWeight = tonal_[static_cast<size_t>(kPeak)];
+                    if (tWeight > 0.01f) {
+                        float fPeak = std::max(25.0f, freqArr[kPeak]);
+                        float logPeak = std::log2(fPeak);
+                        const float* it = std::lower_bound(attrLog, attrLog + attrCount, logPeak);
+                        float bestLog = logPeak;
+                        float bestDist = 1e9f;
+                        if (it != attrLog + attrCount) {
+                            bestDist = std::abs(*it - logPeak);
+                            bestLog = *it;
+                        }
+                        if (it != attrLog) {
+                            float prevLog = *(it - 1);
+                            float d = std::abs(prevLog - logPeak);
+                            if (d < bestDist) { bestDist = d; bestLog = prevLog; }
+                        }
+                        // Capture radius ~4 semitones (0.33 oct) so unrelated registers stay clean
+                        float pull = grav * tWeight * std::exp(-(bestDist * bestDist) / 0.16f);
+                        if (pull > 1e-4f) {
+                            float shiftOct = std::clamp((bestLog - logPeak) * pull, -0.5f, 0.5f);
+                            float ratio = std::exp2(shiftOct);
+                            int delta = static_cast<int>(std::lround(static_cast<float>(kPeak) * (ratio - 1.0f)));
+                            kOut = std::clamp(k + delta, 1, half_ - 1);
+                            fNew = std::clamp(fCur * ratio, 20.0f, nyqLimit);
+                        }
                     }
-                    float pull = grav * std::exp(-(bestDist * bestDist) / 1.15f);
-                    float shiftOct = std::clamp((bestLog - logCur) * pull, -1.0f, 1.0f);
-                    fNew = std::clamp(fCur * std::exp2(shiftOct), 20.0f, nyqLimit);
-                    kOut = std::clamp(static_cast<int>(std::lround(fNew * invBinHz_)), 1, half_ - 1);
                 }
 
                 synEnergy_[static_cast<size_t>(kOut)] += mag * mag;
                 if (mag > synPeak_[static_cast<size_t>(kOut)]) {
                     synPeak_[static_cast<size_t>(kOut)] = mag;
                     synFreq_[static_cast<size_t>(kOut)] = fNew;
-                    synSrcPhase_[static_cast<size_t>(kOut)] = anaPhase_[c][static_cast<size_t>(k)];
+                    synSrcPhase_[static_cast<size_t>(kOut)] = phArr[k];
                 }
             }
 
@@ -1576,7 +1673,7 @@ private:
             for (int j = 1; j < half_; ++j) {
                 float pk = synPeak_[static_cast<size_t>(j)];
                 if (pk > 1e-8f) {
-                    float mag = std::sqrt(synEnergy_[static_cast<size_t>(j)]) * (1.0f + 0.35f * grav);
+                    float mag = std::sqrt(synEnergy_[static_cast<size_t>(j)]);
                     float ph = (prevPk[j] <= 1e-7f)
                         ? synSrcPhase_[static_cast<size_t>(j)]
                         : wrapPi(sumPh[j] + twoPiHopOverSr_ * synFreq_[static_cast<size_t>(j)]);
@@ -1593,6 +1690,7 @@ private:
                 }
                 prevPk[j] = pk;
             }
+            (void)inEnergySum;
 
             fft(fftRe_.data(), fftIm_.data(), true);
             float* acc = outAccum_[c].data();
@@ -1620,8 +1718,13 @@ private:
     float expPhase_ = 1.5707963f;
     float twoPiHopOverSr_ = 0.134f;
     float colaGain_ = 0.6666667f;
+    float smoothAlpha_ = 0.08f;
+    float rootGlideAlpha_ = 0.14f;
 
-    std::vector<float> window_, twRe_, twIm_, binWeight_, smoothJoint_;
+    int trackedCount_ = 0;
+    float trackedLogF_[kMaxRoots]{};
+
+    std::vector<float> window_, twRe_, twIm_, smoothJoint_, instJoint_, tonal_, hssScore_;
     std::vector<int> bitRev_;
     std::vector<float> inFifo_[2], outAccum_[2], outReady_[2];
     std::vector<float> lastPhase_[2], sumPhase_[2], prevSynPeak_[2];
@@ -1629,56 +1732,6 @@ private:
     std::vector<float> fftRe_, fftIm_, synEnergy_, synPeak_, synFreq_, synSrcPhase_;
     int fifoPos_ = 0;
     int outReadPos_ = 0;
-};
-
-// ---------------- Ghost Pitch Dipper (Zero-Latency Tape-Like Delay Bend) ----------------
-// Fast delay increase dips pitch downward on vanished hits; slow release glides back smoothly.
-class GhostPitchDipper {
-public:
-    void prepare(int sampleRate) {
-        const float sr = static_cast<float>(std::max(8000, sampleRate));
-        maxBuf_ = std::max(512, static_cast<int>(std::ceil(0.065f * sr)));
-        bufL_.assign(static_cast<size_t>(maxBuf_), 0.0f);
-        bufR_.assign(static_cast<size_t>(maxBuf_), 0.0f);
-        maxDelay_ = 0.022f * sr; // ~22 ms max dip
-        atk_ = std::exp(-1.0f / std::max(1.0f, 0.008f * sr));
-        rel_ = std::exp(-1.0f / std::max(1.0f, 0.280f * sr));
-        reset();
-    }
-
-    void reset() {
-        std::fill(bufL_.begin(), bufL_.end(), 0.0f);
-        std::fill(bufR_.begin(), bufR_.end(), 0.0f);
-        wPos_ = 0;
-        curDelay_ = 0.0f;
-    }
-
-    inline void processStereo(float& l, float& r, float env, float amount) {
-        bufL_[static_cast<size_t>(wPos_)] = l;
-        bufR_[static_cast<size_t>(wPos_)] = r;
-        const float target = std::clamp(env * amount, 0.0f, 1.0f) * maxDelay_;
-        const float c = (target > curDelay_) ? atk_ : rel_;
-        curDelay_ = target + c * (curDelay_ - target);
-
-        if (curDelay_ > 0.01f) {
-            float rp = static_cast<float>(wPos_) - curDelay_;
-            if (rp < 0.0f) rp += static_cast<float>(maxBuf_);
-            int i0 = static_cast<int>(rp);
-            int i1 = (i0 + 1 < maxBuf_) ? (i0 + 1) : 0;
-            float f = rp - static_cast<float>(i0);
-            l = bufL_[static_cast<size_t>(i0)] + (bufL_[static_cast<size_t>(i1)] - bufL_[static_cast<size_t>(i0)]) * f;
-            r = bufR_[static_cast<size_t>(i0)] + (bufR_[static_cast<size_t>(i1)] - bufR_[static_cast<size_t>(i0)]) * f;
-        }
-        if (++wPos_ >= maxBuf_) wPos_ = 0;
-    }
-
-private:
-    std::vector<float> bufL_, bufR_;
-    int maxBuf_ = 2048;
-    int wPos_ = 0;
-    float maxDelay_ = 1000.0f;
-    float atk_ = 0.99f, rel_ = 0.999f;
-    float curDelay_ = 0.0f;
 };
 
 // ---------------- Lock-Free 64-Band Log Spectrum Analyzer ----------------

@@ -1,8 +1,13 @@
 package com.pitchmaster.pro
 
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.ln
+import kotlin.math.sin
+import kotlin.math.tanh
 
 enum class AudioEngineType(val id: Int, val label: String, val desc: String) {
     RUBBERBAND_R3(0, "Rubber Band R3", "Высокая точность (2-проходный экспорт)"),
@@ -22,13 +27,6 @@ enum class FutureMode(val id: Int, val label: String, val desc: String) {
     SHADOW(1, "Тень", "В настоящее просачивается мягкая размытая тень ещё не прозвучавших нот."),
     BREATH(2, "Вдох", "Перед сильным ударом трек на мгновение проваливается по громкости — как вдох."),
     BOTH(3, "Оба", "Тень будущих аккордов и вдох перед резкими ударами одновременно.")
-}
-
-enum class GhostMode(val id: Int, val label: String, val desc: String) {
-    OFF(0, "Выкл", "Скрывает удары через HPSS и превращает их энергию в невидимую деформацию тела музыки."),
-    PITCH(1, "Тон", "Каждый исчезнувший удар на мгновение прогибает высоту вниз."),
-    FREQ(2, "Сдвиг Гц", "Каждый удар даёт короткую негармоническую дрожь сдвига частот."),
-    SQUEEZE(3, "Сжатие", "Каждый удар сжимает громкость и пространство реверберации вокруг себя.")
 }
 
 enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
@@ -82,6 +80,90 @@ fun evalPitchCurve(freqHz: Double, nodes: List<PitchCurveNode>): Double {
     var sum = 0.0
     for (n in nodes) sum += evalSingleCurveNode(freqHz, n)
     return sum.coerceIn(-24.0, 24.0)
+}
+
+const val TOPO_POINT_COUNT = 50
+
+fun defaultTopoCurve(): List<Float> = List(TOPO_POINT_COUNT) { 0f }
+
+fun evalTopoCurve(frac: Float, topo: List<Float>, phase: Float, mobius: Boolean): Double {
+    if (topo.size < TOPO_POINT_COUNT) return 0.0
+    val u = frac.coerceIn(0f, 1f) - phase
+    val wrapsF = floor(u.toDouble())
+    val wraps = wrapsF.toInt()
+    val uw = (u.toDouble() - wrapsF)
+    val baseSign = if (mobius && (wraps and 1) != 0) -1.0 else 1.0
+
+    val pos = uw * TOPO_POINT_COUNT
+    var i0 = floor(pos).toInt() % TOPO_POINT_COUNT
+    if (i0 < 0) i0 += TOPO_POINT_COUNT
+    var i1 = i0 + 1
+    var s1 = 1.0
+    if (i1 >= TOPO_POINT_COUNT) {
+        i1 = 0
+        if (mobius) s1 = -1.0
+    }
+    val f = pos - floor(pos)
+    val v0 = topo[i0].toDouble()
+    val v1 = topo[i1].toDouble() * s1
+    return ((v0 + (v1 - v0) * f) * baseSign).coerceIn(-12.0, 12.0)
+}
+
+enum class TopoPreset(val id: String, val label: String) {
+    ABYSS("abyss", "Бездна"),
+    MIRROR("mirror", "Зеркало"),
+    COMB("comb", "Гребёнка"),
+    CATHEDRAL("cathedral", "Собор"),
+    FRACTAL("fractal", "Фрактал"),
+    VORTEX("vortex", "Воронка"),
+    SPIRAL("spiral", "Спираль"),
+    DECAY("decay", "Распад")
+}
+
+fun buildTopoPreset(preset: TopoPreset): List<Float> = List(TOPO_POINT_COUNT) { i ->
+    val u = i.toDouble() / (TOPO_POINT_COUNT - 1).toDouble() // 0..1 across 20 Hz .. 20 kHz
+    val v = when (preset) {
+        TopoPreset.ABYSS -> {
+            // Deep sub/low drop, calm mid, eerie high lift
+            -12.0 * exp(-u * 4.8) + 6.5 * exp(-(1.0 - u) * 3.8)
+        }
+        TopoPreset.MIRROR -> {
+            // Flip the entire spectrum upside down
+            12.0 * (1.0 - 2.0 * u)
+        }
+        TopoPreset.COMB -> {
+            // Sharp alternating +/-9 st harmonic comb ripples
+            9.0 * sin(u * 2.0 * PI * 7.0)
+        }
+        TopoPreset.CATHEDRAL -> {
+            // Quantized octave/fifth staircase across registers
+            val steps = doubleArrayOf(-12.0, -7.0, -5.0, 0.0, 0.0, 5.0, 7.0, 12.0)
+            val idx = (u * (steps.size - 1)).toInt().coerceIn(0, steps.size - 1)
+            steps[idx]
+        }
+        TopoPreset.FRACTAL -> {
+            // Multi-scale interfering harmonic waves
+            6.2 * sin(u * 2.0 * PI * 2.0) +
+                3.6 * cos(u * 2.0 * PI * 5.0 + 0.7) +
+                2.2 * sin(u * 2.0 * PI * 11.0 - 0.4)
+        }
+        TopoPreset.VORTEX -> {
+            // Sharp mid-range rift splitting up and down like a singularity
+            val d = u - 0.5
+            11.5 * tanh(d * 9.0) * exp(-d * d * 10.0)
+        }
+        TopoPreset.SPIRAL -> {
+            // Accelerating chirp whose ripples tighten toward the highs
+            9.5 * sin(2.0 * PI * (1.5 * u + 8.5 * u * u))
+        }
+        TopoPreset.DECAY -> {
+            // Deterministic jagged micro-detune canyon
+            val h = sin(i * 12.9898 + 78.233) * 43758.5453
+            val r = (h - floor(h)) * 2.0 - 1.0
+            r * (4.0 + 7.5 * sin(u * PI))
+        }
+    }
+    v.toFloat().coerceIn(-12f, 12f)
 }
 
 enum class DitherOption(val id: Int, val label: String) {
@@ -168,19 +250,20 @@ data class DspState(
     val bandHighSt: Float = 0f,
     val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes(),
     val curveDepth: Float = 1f, // 0f..1f scale factor for pitch curve shifts
+    val curveTopoMode: Boolean = false,
+    val curveTopoPhase: Float = 0f,
+    val curveTopoMobius: Boolean = false,
+    val topoCurve: List<Float> = defaultTopoCurve(),
     // HPSS percussive / beat balance (-1f..+1f; 0 = bypassed)
     val hpssAmount: Float = 0f,
     // Future reading
     val futureMode: FutureMode = FutureMode.OFF,
     val futureAmount: Float = 0f,
     val futureHorizonMs: Float = 350f,
-    // Spectral gravity
+    val futureBrightnessHz: Float = 2400f,
+    // Harmonic spectral gravity
     val gravityAmount: Float = 0f,
-    val gravityCenters: Int = 8,
-    // Ghost drummer
-    val ghostMode: GhostMode = GhostMode.OFF,
-    val ghostAmount: Float = 0f,
-    val ghostMuteDrums: Boolean = true
+    val gravityRoots: Int = 2
 )
 
 data class UserPreset(

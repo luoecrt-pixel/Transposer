@@ -117,9 +117,9 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jint pitchModMode, jfloat driftDepth, jfloat driftSpeed,
     jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt,
     jfloat hpssAmount, jfloat curveDepth,
-    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs,
-    jfloat gravityAmount, jint gravityCenters,
-    jint ghostMode, jfloat ghostAmount, jboolean ghostMuteDrums
+    jboolean curveTopoMode, jfloat curveTopoPhase, jboolean curveTopoMobius,
+    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs, jfloat futureBrightnessHz,
+    jfloat gravityAmount, jint gravityRoots
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -147,14 +147,15 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.bandHighSt = bandHighSt;
     p.hpssAmount = std::clamp(static_cast<float>(hpssAmount), -1.0f, 1.0f);
     p.curveDepth = std::clamp(static_cast<float>(curveDepth), 0.0f, 1.0f);
+    p.curveTopoMode = curveTopoMode == JNI_TRUE;
+    p.curveTopoPhase = std::clamp(static_cast<float>(curveTopoPhase), 0.0f, 1.0f);
+    p.curveTopoMobius = curveTopoMobius == JNI_TRUE;
     p.futureMode = std::clamp(static_cast<int>(futureMode), 0, 3);
     p.futureAmount = std::clamp(static_cast<float>(futureAmount), 0.0f, 1.0f);
     p.futureHorizonMs = std::clamp(static_cast<float>(futureHorizonMs), 50.0f, 1500.0f);
+    p.futureBrightnessHz = std::clamp(static_cast<float>(futureBrightnessHz), 300.0f, 12000.0f);
     p.gravityAmount = std::clamp(static_cast<float>(gravityAmount), 0.0f, 1.0f);
-    p.gravityCenters = std::clamp(static_cast<int>(gravityCenters), 2, 16);
-    p.ghostMode = std::clamp(static_cast<int>(ghostMode), 0, 3);
-    p.ghostAmount = std::clamp(static_cast<float>(ghostAmount), 0.0f, 1.0f);
-    p.ghostMuteDrums = ghostMuteDrums == JNI_TRUE;
+    p.gravityRoots = std::clamp(static_cast<int>(gravityRoots), 1, 3);
     gEngine->updateParams(p);
 }
 
@@ -178,6 +179,23 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdatePitchCurve(
     }
     env->ReleaseFloatArrayElements(packed, vals, JNI_ABORT);
     gEngine->updatePitchCurve(nodes);
+}
+
+JNIEXPORT void JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateTopoCurve(
+    JNIEnv* env, jobject, jfloatArray values
+) {
+    if (!gEngine || !values) return;
+    jsize len = env->GetArrayLength(values);
+    if (len < kTopoPointCount) return;
+    jfloat* vals = env->GetFloatArrayElements(values, nullptr);
+    if (!vals) return;
+    TopoCurveArray topo = makeDefaultTopoCurve();
+    for (int i = 0; i < kTopoPointCount; ++i) {
+        topo[static_cast<size_t>(i)] = std::clamp(static_cast<float>(vals[i]), -12.0f, 12.0f);
+    }
+    env->ReleaseFloatArrayElements(values, vals, JNI_ABORT);
+    gEngine->updateTopoCurve(topo);
 }
 
 JNIEXPORT jfloatArray JNICALL

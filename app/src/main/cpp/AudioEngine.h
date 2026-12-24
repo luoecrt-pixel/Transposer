@@ -68,6 +68,7 @@ public:
     void setLoop(bool enabled, int64_t startFrame, int64_t endFrame);
     void updateParams(const DspParams& newParams);
     void updatePitchCurve(const PitchCurveArray& nodes);
+    void updateTopoCurve(const TopoCurveArray& values);
     void getSpectrum(float* outBands) const { spectrum_.readBands(outBands); }
 
     // Real-time lossless 32-bit float WAV recording (lock-free from audio thread)
@@ -104,11 +105,10 @@ private:
     int64_t rtToMasterFrame(int64_t rtFrame) const;
 
     static bool isMultibandActive(const DspParams& p);
-    static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve);
+    static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve, const TopoCurveArray& topo);
     static bool isHpssActive(const DspParams& p);
     static bool isFutureActive(const DspParams& p);
     static bool isGravityActive(const DspParams& p);
-    static bool isGhostActive(const DspParams& p);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
@@ -132,6 +132,12 @@ private:
     PitchCurveArray activeCurve_ = makeDefaultPitchCurve();
     PitchCurveArray pendingCurve_ = makeDefaultPitchCurve();
     bool curveDirty_ = false;
+    TopoCurveArray activeTopo_ = makeDefaultTopoCurve();
+    TopoCurveArray pendingTopo_ = makeDefaultTopoCurve();
+    bool topoDirty_ = false;
+    bool lastWarperTopoMode_ = false;
+    float lastWarperTopoPhase_ = 0.0f;
+    bool lastWarperTopoMobius_ = false;
 
     // Active stretchers (owned by audio thread while stream is active)
     std::unique_ptr<RB> rb_;
@@ -146,8 +152,6 @@ private:
     bool gravityWasActive_ = false;
     std::unique_ptr<HpssSeparator> hpss_;
     bool hpssWasActive_ = false;
-    GhostPitchDipper ghostDipper_;
-    bool ghostWasActive_ = false;
     SpectrumAnalyzer spectrum_;
     bool mainEngineWasNeutral_ = true;
 
@@ -167,8 +171,8 @@ private:
     float smoothedHpss_ = 0.0f;
     float smoothedCurveDepth_ = 1.0f;
     float smoothedFutureAmt_ = 0.0f;
+    float smoothedFutureBright_ = 2400.0f;
     float smoothedGravityAmt_ = 0.0f;
-    float smoothedGhostAmt_ = 0.0f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;
@@ -208,5 +212,5 @@ private:
     std::atomic<bool> exporting_{false};
 
     // Pre-allocated scratch buffers for real-time callback (no resize on audio thread)
-    std::vector<float> inL_, inR_, outL_, outR_, ghostEnv_;
+    std::vector<float> inL_, inR_, outL_, outR_;
 };

@@ -380,6 +380,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updateDsp(forceUndo = true) { it.copy(curveNodes = defaultPitchCurveNodes()) }
     }
 
+    fun updateTopoCurve(values: List<Float>, forceUndo: Boolean = false) {
+        if (values.size != TOPO_POINT_COUNT) return
+        updateDsp(forceUndo = forceUndo) { it.copy(topoCurve = values) }
+    }
+
+    fun applyTopoPreset(preset: TopoPreset) {
+        updateDsp(forceUndo = true) {
+            it.copy(
+                pitchModMode = PitchModMode.CURVE,
+                curveTopoMode = true,
+                topoCurve = buildTopoPreset(preset),
+                curveTopoPhase = 0f
+            )
+        }
+    }
+
+    fun transformTopoCurve(op: String) {
+        updateDsp(forceUndo = true) { d ->
+            val cur = if (d.topoCurve.size == TOPO_POINT_COUNT) d.topoCurve else defaultTopoCurve()
+            val n = TOPO_POINT_COUNT
+            val next = when (op) {
+                "invert" -> cur.map { (-it).coerceIn(-12f, 12f) }
+                "mirror" -> cur.reversed()
+                "smooth" -> List(n) { i ->
+                    val prev = if (i == 0) (if (d.curveTopoMobius) -cur[n - 1] else cur[n - 1]) else cur[i - 1]
+                    val nextV = if (i == n - 1) (if (d.curveTopoMobius) -cur[0] else cur[0]) else cur[i + 1]
+                    (prev * 0.25f + cur[i] * 0.5f + nextV * 0.25f).coerceIn(-12f, 12f)
+                }
+                "reset" -> defaultTopoCurve()
+                else -> cur
+            }
+            d.copy(topoCurve = next, curveTopoPhase = if (op == "reset") 0f else d.curveTopoPhase)
+        }
+    }
+
     fun applyUserPreset(preset: UserPreset) {
         val cur = _ui.value.dsp
         if (cur != preset.state) {
@@ -595,14 +630,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             bandHighSt = d.bandHighSt,
             hpssAmount = d.hpssAmount,
             curveDepth = d.curveDepth,
+            curveTopoMode = d.curveTopoMode,
+            curveTopoPhase = d.curveTopoPhase,
+            curveTopoMobius = d.curveTopoMobius,
             futureMode = d.futureMode.id,
             futureAmount = d.futureAmount,
             futureHorizonMs = d.futureHorizonMs,
+            futureBrightnessHz = d.futureBrightnessHz,
             gravityAmount = d.gravityAmount,
-            gravityCenters = d.gravityCenters,
-            ghostMode = d.ghostMode.id,
-            ghostAmount = d.ghostAmount,
-            ghostMuteDrums = d.ghostMuteDrums
+            gravityRoots = d.gravityRoots
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -615,6 +651,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             packed[b + 4] = n.q
         }
         NativeAudioBridge.nativeUpdatePitchCurve(packed)
+        val topoArr = FloatArray(TOPO_POINT_COUNT) { i -> d.topoCurve.getOrElse(i) { 0f } }
+        NativeAudioBridge.nativeUpdateTopoCurve(topoArr)
     }
 
     private fun persistUserPresets(list: List<UserPreset>) {
@@ -647,14 +685,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("bandHighSt", s.bandHighSt.toDouble())
                 put("hpssAmount", s.hpssAmount.toDouble())
                 put("curveDepth", s.curveDepth.toDouble())
+                put("curveTopoMode", s.curveTopoMode)
+                put("curveTopoPhase", s.curveTopoPhase.toDouble())
+                put("curveTopoMobius", s.curveTopoMobius)
+                if (s.topoCurve.any { abs(it) > 0.005f }) {
+                    val tArr = JSONArray()
+                    s.topoCurve.forEach { tArr.put(it.toDouble()) }
+                    put("topoCurve", tArr)
+                }
                 put("futureMode", s.futureMode.id)
                 put("futureAmount", s.futureAmount.toDouble())
                 put("futureHorizonMs", s.futureHorizonMs.toDouble())
+                put("futureBrightnessHz", s.futureBrightnessHz.toDouble())
                 put("gravityAmount", s.gravityAmount.toDouble())
-                put("gravityCenters", s.gravityCenters)
-                put("ghostMode", s.ghostMode.id)
-                put("ghostAmount", s.ghostAmount.toDouble())
-                put("ghostMuteDrums", s.ghostMuteDrums)
+                put("gravityRoots", s.gravityRoots)
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -727,6 +771,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 bandHighSt = o.optDouble("bandHighSt", 0.0).toFloat().coerceIn(-12f, 12f),
                                 curveNodes = parseCurveNodes(o.optJSONArray("curveNodes")),
                                 curveDepth = o.optDouble("curveDepth", 1.0).toFloat().coerceIn(0f, 1f),
+                                curveTopoMode = o.optBoolean("curveTopoMode", false),
+                                curveTopoPhase = o.optDouble("curveTopoPhase", 0.0).toFloat().coerceIn(0f, 1f),
+                                curveTopoMobius = o.optBoolean("curveTopoMobius", false),
+                                topoCurve = parseTopoCurve(o.optJSONArray("topoCurve")),
                                 hpssAmount = when {
                                     o.has("hpssAmount") -> o.optDouble("hpssAmount", 0.0).toFloat()
                                     o.optInt("transientMode", 0) == 3 -> o.optDouble("transientAmount", 0.0).toFloat()
@@ -737,13 +785,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 } ?: FutureMode.OFF,
                                 futureAmount = o.optDouble("futureAmount", 0.0).toFloat().coerceIn(0f, 1f),
                                 futureHorizonMs = o.optDouble("futureHorizonMs", 350.0).toFloat().coerceIn(50f, 1500f),
+                                futureBrightnessHz = o.optDouble("futureBrightnessHz", 2400.0).toFloat().coerceIn(300f, 12000f),
                                 gravityAmount = o.optDouble("gravityAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                gravityCenters = o.optInt("gravityCenters", 8).coerceIn(2, 16),
-                                ghostMode = GhostMode.entries.firstOrNull {
-                                    it.id == o.optInt("ghostMode", 0)
-                                } ?: GhostMode.OFF,
-                                ghostAmount = o.optDouble("ghostAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                ghostMuteDrums = o.optBoolean("ghostMuteDrums", true)
+                                gravityRoots = if (o.has("gravityRoots")) o.optInt("gravityRoots", 2).coerceIn(1, 3) else 2
                             )
                         )
                     )
@@ -770,6 +814,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     q = n.optDouble("q", 0.71).toFloat().coerceIn(0.15f, 8.0f)
                 )
             } else defaults[i]
+        }
+    }
+
+    private fun parseTopoCurve(arr: JSONArray?): List<Float> {
+        if (arr == null || arr.length() == 0) return defaultTopoCurve()
+        return List(TOPO_POINT_COUNT) { i ->
+            if (i < arr.length()) arr.optDouble(i, 0.0).toFloat().coerceIn(-12f, 12f) else 0f
         }
     }
 

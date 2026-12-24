@@ -50,6 +50,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlin.math.abs
 import kotlin.math.cbrt
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
@@ -66,7 +67,6 @@ private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
 private val AccentFuture = Color(0xFF22D3EE)  // Cyan: Future reading
 private val AccentGravity = Color(0xFFEAB308) // Gold: Spectral gravity
 private val AccentBeat = Color(0xFFFB923C)    // Orange: Transients / beats
-private val AccentGhost = Color(0xFFF87171)   // Coral: Ghost drummer
 private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
 private val AccentGreen = Color(0xFF34D399)  // Emerald: Output & export
@@ -535,7 +535,6 @@ private fun ProScreenContent(
     val modActive = dsp.pitchModMode != PitchModMode.OFF
     val gravityActive = dsp.gravityAmount > 0.005f
     val beatActive = abs(dsp.hpssAmount) > 0.005f
-    val ghostActive = dsp.ghostMode != GhostMode.OFF && dsp.ghostAmount > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
     val outputActive = abs(dsp.gainDb) > 0.05f
@@ -726,7 +725,7 @@ private fun ProScreenContent(
         statusText = futStatus,
         compactMode = compactMode,
         onReset = if (dsp.futureMode != FutureMode.OFF) {
-            { vm.updateDsp(forceUndo = true) { it.copy(futureMode = FutureMode.OFF, futureAmount = 0f, futureHorizonMs = 350f) } }
+            { vm.updateDsp(forceUndo = true) { it.copy(futureMode = FutureMode.OFF, futureAmount = 0f, futureHorizonMs = 350f, futureBrightnessHz = 2400f) } }
         } else null
     ) {
         Text(
@@ -769,6 +768,23 @@ private fun ProScreenContent(
                 valueText = "${dsp.futureHorizonMs.roundToInt()} мс",
                 accent = AccentFuture
             ) { v -> vm.updateDsp { it.copy(futureHorizonMs = v) } }
+            if (dsp.futureMode == FutureMode.SHADOW || dsp.futureMode == FutureMode.BOTH) {
+                val bMin = ln(300.0)
+                val bMax = ln(12000.0)
+                val bFrac = ((ln(dsp.futureBrightnessHz.toDouble().coerceIn(300.0, 12000.0)) - bMin) / (bMax - bMin)).toFloat()
+                val bHz = dsp.futureBrightnessHz.roundToInt()
+                val bLabel = if (bHz >= 1000) String.format("%.1f кГц", bHz / 1000f) else "$bHz Гц"
+                LabeledSlider(
+                    label = "Яркость тени",
+                    value = bFrac,
+                    range = 0f..1f,
+                    valueText = bLabel,
+                    accent = AccentFuture
+                ) { u ->
+                    val newHz = exp(bMin + u.coerceIn(0f, 1f) * (bMax - bMin)).toFloat()
+                    vm.updateDsp { it.copy(futureBrightnessHz = newHz) }
+                }
+            }
         }
     }
 
@@ -789,7 +805,10 @@ private fun ProScreenContent(
                         bandMidSt = 0f,
                         bandHighSt = 0f,
                         curveNodes = defaultPitchCurveNodes(),
-                        curveDepth = 1f
+                        curveDepth = 1f,
+                        curveTopoPhase = 0f,
+                        curveTopoMobius = false,
+                        topoCurve = defaultTopoCurve()
                     )
                 }
             }
@@ -886,37 +905,67 @@ private fun ProScreenContent(
                     valueText = "${(dsp.curveDepth * 100f).roundToInt()}%",
                     accent = AccentMod
                 ) { v -> vm.updateDsp { it.copy(curveDepth = v) } }
-                PitchCurveEditor(
-                    nodes = dsp.curveNodes,
-                    spectrum = spectrum,
-                    curveDepth = dsp.curveDepth,
-                    selectedIndex = selectedCurveNode,
-                    onSelect = onSelectCurveNode,
-                    onNodeChange = { idx, fn -> vm.updateCurveNode(idx, fn) },
-                    onEditField = onEditField,
-                    onResetAll = { vm.resetPitchCurve() }
-                )
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ModeChip(
+                        label = "6 точек",
+                        selected = !dsp.curveTopoMode,
+                        accent = AccentMod
+                    ) { vm.updateDsp(forceUndo = true) { it.copy(curveTopoMode = false) } }
+                    ModeChip(
+                        label = "50 полос (топология)",
+                        selected = dsp.curveTopoMode,
+                        accent = AccentMod
+                    ) { vm.updateDsp(forceUndo = true) { it.copy(curveTopoMode = true) } }
+                }
+                if (!dsp.curveTopoMode) {
+                    PitchCurveEditor(
+                        nodes = dsp.curveNodes,
+                        spectrum = spectrum,
+                        curveDepth = dsp.curveDepth,
+                        selectedIndex = selectedCurveNode,
+                        onSelect = onSelectCurveNode,
+                        onNodeChange = { idx, fn -> vm.updateCurveNode(idx, fn) },
+                        onEditField = onEditField,
+                        onResetAll = { vm.resetPitchCurve() }
+                    )
+                } else {
+                    TopoCurveEditor(
+                        topo = dsp.topoCurve,
+                        spectrum = spectrum,
+                        curveDepth = dsp.curveDepth,
+                        phase = dsp.curveTopoPhase,
+                        mobius = dsp.curveTopoMobius,
+                        onTopoChange = { vals, force -> vm.updateTopoCurve(vals, force) },
+                        onPhaseChange = { ph -> vm.updateDsp { it.copy(curveTopoPhase = ph) } },
+                        onToggleMobius = { vm.updateDsp(forceUndo = true) { it.copy(curveTopoMobius = !it.curveTopoMobius) } },
+                        onApplyPreset = { vm.applyTopoPreset(it) },
+                        onTransform = { vm.transformTopoCurve(it) }
+                    )
+                }
             }
             PitchModMode.OFF -> Unit
         }
     }
 
-    // Spectral Gravity (Gold)
+    // Harmonic Spectral Gravity (Gold)
     val gravPct = (dsp.gravityAmount * 100f).roundToInt()
     ModuleCard(
         title = "Спектральная гравитация",
         icon = Icons.Rounded.Grain,
         accent = AccentGravity,
         isActive = gravityActive,
-        statusText = if (gravityActive) "$gravPct% • ${dsp.gravityCenters} ц." else "Выкл",
+        statusText = if (gravityActive) "$gravPct% • ${dsp.gravityRoots} оп." else "Выкл",
         compactMode = compactMode,
         onReset = if (gravityActive) {
-            { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f, gravityCenters = 8) } }
+            { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f, gravityRoots = 2) } }
         } else null
     ) {
         EffectSlider(
             title = "Кристаллизация",
-            desc = "Слабые частоты притягиваются к главным пикам самого трека без чужих нот и потери громкости.",
+            desc = "Тянет тональные пики к натуральным обертонам опорных тонов самого трека, оставляя шум и ударные в покое.",
             valueText = "$gravPct%",
             value = dsp.gravityAmount,
             range = 0f..1f,
@@ -927,12 +976,13 @@ private fun ProScreenContent(
         )
         if (gravityActive) {
             LabeledSlider(
-                label = "Центры притяжения",
-                value = dsp.gravityCenters.toFloat(),
-                range = 2f..16f,
-                valueText = "${dsp.gravityCenters}",
-                accent = AccentGravity
-            ) { v -> vm.updateDsp { it.copy(gravityCenters = v.roundToInt().coerceIn(2, 16)) } }
+                label = "Опорные тоны",
+                value = dsp.gravityRoots.toFloat(),
+                range = 1f..3f,
+                valueText = "${dsp.gravityRoots}",
+                accent = AccentGravity,
+                steps = 1
+            ) { v -> vm.updateDsp { it.copy(gravityRoots = v.roundToInt().coerceIn(1, 3)) } }
         }
     }
 
@@ -962,73 +1012,6 @@ private fun ProScreenContent(
             onReset = { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } },
             showReset = false
         )
-    }
-
-    // Ghost Drummer (Coral)
-    val ghostPct = (dsp.ghostAmount * 100f).roundToInt()
-    val ghostStatus = when {
-        dsp.ghostMode == GhostMode.OFF -> "Выкл"
-        ghostPct == 0 -> "${dsp.ghostMode.label} 0%"
-        else -> "${dsp.ghostMode.label} $ghostPct%"
-    }
-    ModuleCard(
-        title = "Призрачный ударник",
-        icon = Icons.Rounded.GraphicEq,
-        accent = AccentGhost,
-        isActive = ghostActive,
-        statusText = ghostStatus,
-        compactMode = compactMode,
-        onReset = if (dsp.ghostMode != GhostMode.OFF) {
-            { vm.updateDsp(forceUndo = true) { it.copy(ghostMode = GhostMode.OFF, ghostAmount = 0f, ghostMuteDrums = true) } }
-        } else null
-    ) {
-        Text(
-            dsp.ghostMode.desc,
-            fontSize = 11.sp,
-            color = TextMuted,
-            lineHeight = 15.sp
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            GhostMode.entries.forEach { mode ->
-                ModeChip(
-                    label = mode.label,
-                    selected = dsp.ghostMode == mode,
-                    accent = AccentGhost
-                ) {
-                    vm.updateDsp(forceUndo = true) { d ->
-                        val nextAmt = if (mode != GhostMode.OFF && d.ghostAmount < 0.01f) 0.65f else d.ghostAmount
-                        d.copy(ghostMode = mode, ghostAmount = nextAmt)
-                    }
-                }
-            }
-        }
-        if (dsp.ghostMode != GhostMode.OFF) {
-            Spacer(Modifier.height(8.dp))
-            LabeledSlider(
-                label = "Сила воздействия",
-                value = dsp.ghostAmount,
-                range = 0f..1f,
-                valueText = "$ghostPct%",
-                accent = AccentGhost
-            ) { v -> vm.updateDsp { it.copy(ghostAmount = v) } }
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("Скрыть сами удары (HPSS)", fontSize = 13.sp)
-                Switch(
-                    checked = dsp.ghostMuteDrums,
-                    onCheckedChange = { v -> vm.updateDsp(forceUndo = true) { it.copy(ghostMuteDrums = v) } },
-                    colors = accentSwitchColors(AccentGhost),
-                    modifier = Modifier.scale(0.88f)
-                )
-            }
-        }
     }
 
     // 5. Frequency Shift (Teal)
@@ -1165,6 +1148,302 @@ private fun yFracToSt(frac: Float): Float =
 private fun formatCurveFreq(hz: Float): String {
     val r = hz.roundToInt()
     return if (r >= 1000) String.format("%.1fk", r / 1000f) else "$r"
+}
+
+@Composable
+private fun TopoCurveEditor(
+    topo: List<Float>,
+    spectrum: List<Float>,
+    curveDepth: Float,
+    phase: Float,
+    mobius: Boolean,
+    onTopoChange: (List<Float>, Boolean) -> Unit,
+    onPhaseChange: (Float) -> Unit,
+    onToggleMobius: () -> Unit,
+    onApplyPreset: (TopoPreset) -> Unit,
+    onTransform: (String) -> Unit
+) {
+    var wideBrush by remember { mutableStateOf(true) }
+    val latestTopo by rememberUpdatedState(topo)
+    val latestPhase by rememberUpdatedState(phase)
+    val latestMobius by rememberUpdatedState(mobius)
+    val latestWide by rememberUpdatedState(wideBrush)
+    val latestOnChange by rememberUpdatedState(onTopoChange)
+
+    val density = LocalDensity.current
+    val padLeft = with(density) { 8.dp.toPx() }
+    val padRight = with(density) { 26.dp.toPx() }
+    val padTop = with(density) { 10.dp.toPx() }
+    val padBottom = with(density) { 20.dp.toPx() }
+
+    val labelPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = TextMuted.toArgb()
+            textSize = with(density) { 9.sp.toPx() }
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
+    val yLabelPaint = remember(density) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            color = TextMuted.toArgb()
+            textSize = with(density) { 9.sp.toPx() }
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+    }
+
+    fun paintPoint(arr: MutableList<Float>, screenIdx: Int, st: Float) {
+        val n = TOPO_POINT_COUNT
+        val ph = latestPhase
+        val mob = latestMobius
+        val radius = if (latestWide) 2 else 0
+        for (d in -radius..radius) {
+            val sIdx = screenIdx + d
+            if (sIdx !in 0 until n) continue
+            val w = if (radius == 0) 1f else exp(-(d * d) / 2.2f)
+            val u = (sIdx.toFloat() / n.toFloat()) - ph
+            val wraps = floor(u.toDouble()).toInt()
+            val uw = u - wraps.toFloat()
+            val tIdx = (floor((uw * n).toDouble()).toInt() % n + n) % n
+            val sgn = if (mob && (wraps and 1) != 0) -1f else 1f
+            val target = (st * sgn).coerceIn(-12f, 12f)
+            arr[tIdx] = (arr[tIdx] * (1f - w) + target * w).coerceIn(-12f, 12f)
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    // Wild curve templates row
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Шаблоны:", fontSize = 11.sp, color = TextMuted)
+        TopoPreset.entries.forEach { preset ->
+            SmallChip(preset.label, selected = false, accent = AccentMod) {
+                onApplyPreset(preset)
+            }
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    // Interactive 50-band freehand canvas
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(210.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(GraphBg)
+            .border(1.dp, GraphGrid, RoundedCornerShape(10.dp))
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val plotW = (size.width - padLeft - padRight).coerceAtLeast(1f)
+                    val plotH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+                    down.consume()
+
+                    val work = if (latestTopo.size == TOPO_POINT_COUNT) {
+                        latestTopo.toMutableList()
+                    } else {
+                        defaultTopoCurve().toMutableList()
+                    }
+
+                    fun toIdx(x: Float): Int {
+                        val fx = ((x - padLeft) / plotW).coerceIn(0f, 0.9999f)
+                        return (fx * TOPO_POINT_COUNT).toInt().coerceIn(0, TOPO_POINT_COUNT - 1)
+                    }
+                    fun toSt(y: Float): Float {
+                        val fy = ((y - padTop) / plotH).coerceIn(0f, 1f)
+                        val v = yFracToSt(fy)
+                        return if (abs(v) < 0.2f) 0f else v
+                    }
+
+                    var prevIdx = toIdx(down.position.x)
+                    var prevSt = toSt(down.position.y)
+                    paintPoint(work, prevIdx, prevSt)
+                    latestOnChange(work.toList(), true)
+
+                    val dragId = down.id
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == dragId } ?: break
+                        if (!change.pressed) break
+                        if (change.positionChanged()) {
+                            change.consume()
+                            val curIdx = toIdx(change.position.x)
+                            val curSt = toSt(change.position.y)
+                            val steps = abs(curIdx - prevIdx).coerceAtLeast(1)
+                            for (s in 1..steps) {
+                                val t = s.toFloat() / steps.toFloat()
+                                val ix = (prevIdx + (curIdx - prevIdx) * t).roundToInt()
+                                val sv = prevSt + (curSt - prevSt) * t
+                                paintPoint(work, ix, sv)
+                            }
+                            prevIdx = curIdx
+                            prevSt = curSt
+                            latestOnChange(work.toList(), false)
+                        }
+                    }
+                }
+            }
+    ) {
+        val plotW = (size.width - padLeft - padRight).coerceAtLeast(1f)
+        val plotH = (size.height - padTop - padBottom).coerceAtLeast(1f)
+        val zeroY = padTop + plotH * 0.5f
+
+        // Live background spectrum
+        if (spectrum.size >= 2) {
+            val specLine = Path()
+            val specFill = Path()
+            val bottomY = padTop + plotH
+            val last = spectrum.size - 1
+            for (i in 0..last) {
+                val frac = i.toFloat() / last.toFloat()
+                val x = padLeft + frac * plotW
+                val amp = spectrum[i].coerceIn(0f, 1f)
+                val y = bottomY - amp * plotH * 0.92f
+                if (i == 0) {
+                    specLine.moveTo(x, y)
+                    specFill.moveTo(x, bottomY)
+                    specFill.lineTo(x, y)
+                } else {
+                    specLine.lineTo(x, y)
+                    specFill.lineTo(x, y)
+                }
+            }
+            specFill.lineTo(padLeft + plotW, bottomY)
+            specFill.close()
+            clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = bottomY) {
+                drawPath(specFill, AccentMod.copy(alpha = 0.16f))
+                drawPath(specLine, AccentMod.copy(alpha = 0.36f), style = Stroke(width = 1.2f))
+            }
+        }
+
+        // Frequency grid
+        val vFreqs = listOf(31 to "31", 63 to "63", 125 to "125", 250 to "250", 500 to "500", 1000 to "1k", 2000 to "2k", 4000 to "4k", 8000 to "8k", 16000 to "16k")
+        vFreqs.forEach { (hz, lbl) ->
+            val x = padLeft + freqToXFrac(hz.toDouble()) * plotW
+            drawLine(GraphGrid, Offset(x, padTop), Offset(x, padTop + plotH), strokeWidth = 1f)
+            drawContext.canvas.nativeCanvas.drawText(lbl, x, size.height - 5f, labelPaint)
+        }
+
+        // Semitone grid
+        val hSteps = listOf(12 to "+12", 6 to "+6", 0 to "0", -6 to "−6", -12 to "−12")
+        hSteps.forEach { (st, lbl) ->
+            val y = padTop + stToYFrac(st.toDouble()) * plotH
+            drawLine(
+                color = if (st == 0) TextMuted.copy(alpha = 0.55f) else GraphGrid,
+                start = Offset(padLeft, y),
+                end = Offset(padLeft + plotW, y),
+                strokeWidth = if (st == 0) 1.5f else 1f
+            )
+            drawContext.canvas.nativeCanvas.drawText(lbl, size.width - 3f, y + 3f, yLabelPaint)
+        }
+
+        // Subtle vertical seam marker when rotated on torus / Mobius strip
+        if (phase > 0.005f && phase < 0.995f) {
+            val sx = padLeft + phase * plotW
+            drawLine(
+                color = if (mobius) AccentReverb.copy(alpha = 0.55f) else AccentMod.copy(alpha = 0.45f),
+                start = Offset(sx, padTop),
+                end = Offset(sx, padTop + plotH),
+                strokeWidth = 1.6f
+            )
+        }
+
+        // Draw 50 subtle vertical band stems + smooth curve
+        val depthD = curveDepth.toDouble().coerceIn(0.0, 1.0)
+        val showGuide = depthD < 0.995
+        val linePath = Path()
+        val fillPath = Path()
+        val guidePath = Path()
+        val samples = 150
+        for (i in 0..samples) {
+            val frac = i.toFloat() / samples.toFloat()
+            val x = padLeft + frac * plotW
+            val rawSt = evalTopoCurve(frac, topo, phase, mobius)
+            val st = (rawSt * depthD).coerceIn(-12.0, 12.0)
+            val y = padTop + stToYFrac(st) * plotH
+            if (i == 0) {
+                linePath.moveTo(x, y)
+                fillPath.moveTo(x, zeroY)
+                fillPath.lineTo(x, y)
+                if (showGuide) guidePath.moveTo(x, padTop + stToYFrac(rawSt) * plotH)
+            } else {
+                linePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+                if (showGuide) guidePath.lineTo(x, padTop + stToYFrac(rawSt) * plotH)
+            }
+        }
+        fillPath.lineTo(padLeft + plotW, zeroY)
+        fillPath.close()
+
+        for (b in 0 until TOPO_POINT_COUNT) {
+            val frac = (b + 0.5f) / TOPO_POINT_COUNT.toFloat()
+            val x = padLeft + frac * plotW
+            val st = (evalTopoCurve(frac, topo, phase, mobius) * depthD).coerceIn(-12.0, 12.0)
+            val y = padTop + stToYFrac(st) * plotH
+            val col = if (st >= 0.0) CurvePosStroke else CurveNegStroke
+            drawLine(col.copy(alpha = 0.26f), Offset(x, zeroY), Offset(x, y), strokeWidth = 1.4f)
+            drawCircle(col.copy(alpha = 0.75f), radius = 1.9f, center = Offset(x, y))
+        }
+
+        if (showGuide) {
+            clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = padTop + plotH) {
+                drawPath(guidePath, Color.White.copy(alpha = 0.20f), style = Stroke(width = 1.2f))
+            }
+        }
+        clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = zeroY) {
+            drawPath(fillPath, CurvePosFill)
+            drawPath(linePath, CurvePosStroke, style = Stroke(width = 2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        clipRect(left = padLeft, top = zeroY, right = padLeft + plotW, bottom = padTop + plotH) {
+            drawPath(fillPath, CurveNegFill)
+            drawPath(linePath, CurveNegStroke, style = Stroke(width = 2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+    }
+
+    Spacer(Modifier.height(6.dp))
+
+    // Topological phase rotation slider (torus / Mobius strip)
+    LabeledSlider(
+        label = if (mobius) "Вращение (Мёбиус)" else "Вращение (тор)",
+        value = phase,
+        range = 0f..1f,
+        valueText = "${(phase * 360f).roundToInt()}°",
+        accent = if (mobius) AccentReverb else AccentMod
+    ) { onPhaseChange(it) }
+
+    // Topological actions & brush width
+    Row(
+        Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        ModeChip(
+            label = "Мёбиус",
+            selected = mobius,
+            accent = AccentReverb
+        ) { onToggleMobius() }
+        SmallChip(if (wideBrush) "Кисть: плавная" else "Кисть: точная", selected = false, accent = AccentMod) {
+            wideBrush = !wideBrush
+        }
+        SmallChip("Инверсия") { onTransform("invert") }
+        SmallChip("Зеркало") { onTransform("mirror") }
+        SmallChip("Сгладить") { onTransform("smooth") }
+        SmallChip("Сброс", selected = false, accent = AccentWarn) { onTransform("reset") }
+    }
+
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "Рисуйте пальцем прямо по графику (50 полос). Вращение сдвигает кривую по кругу; «Мёбиус» переворачивает знак на стыке.",
+        fontSize = 10.sp,
+        color = TextMuted,
+        lineHeight = 14.sp
+    )
 }
 
 @Composable
@@ -2070,6 +2349,7 @@ private fun LabeledSlider(
     range: ClosedFloatingPointRange<Float>,
     valueText: String,
     accent: Color = Accent,
+    steps: Int = 0,
     onChange: (Float) -> Unit
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -2080,6 +2360,7 @@ private fun LabeledSlider(
         value = value,
         onValueChange = onChange,
         valueRange = range,
+        steps = steps,
         colors = accentSliderColors(accent)
     )
 }

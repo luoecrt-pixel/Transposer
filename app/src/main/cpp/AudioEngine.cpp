@@ -133,7 +133,6 @@ AudioEngine::AudioEngine() {
     inR_.resize(kScratchSize, 0.0f);
     outL_.resize(kScratchSize, 0.0f);
     outR_.resize(kScratchSize, 0.0f);
-    ghostEnv_.resize(kSubBlock, 0.0f);
     drift_.reset();
     SincResampler::warmUpRealtimeTable();
 }
@@ -211,10 +210,12 @@ int64_t AudioEngine::rtToMasterFrame(int64_t rtFrame) const {
     return std::clamp<int64_t>(static_cast<int64_t>(std::llround(scaled)), 0, mt);
 }
 
-bool AudioEngine::isCurveModeActive(const DspParams& p, const PitchCurveArray& curve) {
-    return p.pitchModMode == static_cast<int>(PitchModMode::CURVE) &&
-           p.curveDepth > 0.005f &&
-           SpectralPitchWarper::isCurveActive(curve);
+bool AudioEngine::isCurveModeActive(const DspParams& p, const PitchCurveArray& curve, const TopoCurveArray& topo) {
+    if (p.pitchModMode != static_cast<int>(PitchModMode::CURVE) || p.curveDepth <= 0.005f) {
+        return false;
+    }
+    return p.curveTopoMode ? SpectralPitchWarper::isTopoActive(topo)
+                           : SpectralPitchWarper::isCurveActive(curve);
 }
 
 bool AudioEngine::isHpssActive(const DspParams& p) {
@@ -227,10 +228,6 @@ bool AudioEngine::isFutureActive(const DspParams& p) {
 
 bool AudioEngine::isGravityActive(const DspParams& p) {
     return p.gravityAmount > 0.005f;
-}
-
-bool AudioEngine::isGhostActive(const DspParams& p) {
-    return p.ghostMode != static_cast<int>(GhostMode::OFF) && p.ghostAmount > 0.005f;
 }
 
 bool AudioEngine::needsStructuralRebuild(const DspParams& a, const DspParams& b) {
@@ -350,6 +347,10 @@ bool AudioEngine::loadFile(
             activeCurve_ = pendingCurve_;
             curveDirty_ = false;
         }
+        if (topoDirty_) {
+            activeTopo_ = pendingTopo_;
+            topoDirty_ = false;
+        }
         lastBuiltParams_ = activeParams_;
         stagedRb_.reset();
         stagedSs_.reset();
@@ -367,8 +368,8 @@ bool AudioEngine::loadFile(
     smoothedHpss_ = activeParams_.hpssAmount;
     smoothedCurveDepth_ = activeParams_.curveDepth;
     smoothedFutureAmt_ = activeParams_.futureAmount;
+    smoothedFutureBright_ = activeParams_.futureBrightnessHz;
     smoothedGravityAmt_ = activeParams_.gravityAmount;
-    smoothedGhostAmt_ = activeParams_.ghostAmount;
     prevDriftSt_ = 0.0f;
     lastAppliedPitch_ = 999.0f;
     lastAppliedTempo_ = -1.0f;
@@ -389,7 +390,14 @@ bool AudioEngine::loadFile(
 
     warper_ = std::make_unique<SpectralPitchWarper>();
     warper_->prepare(rtSr, 1024);
-    warper_->setTargetCurve(activeCurve_, true);
+    if (activeParams_.curveTopoMode) {
+        warper_->setTargetTopoCurve(activeTopo_, activeParams_.curveTopoPhase, activeParams_.curveTopoMobius, true);
+    } else {
+        warper_->setTargetCurve(activeCurve_, true);
+    }
+    lastWarperTopoMode_ = activeParams_.curveTopoMode;
+    lastWarperTopoPhase_ = activeParams_.curveTopoPhase;
+    lastWarperTopoMobius_ = activeParams_.curveTopoMobius;
     warperWasActive_ = false;
 
     future_ = std::make_unique<FutureReader>();
@@ -403,9 +411,6 @@ bool AudioEngine::loadFile(
     hpss_ = std::make_unique<HpssSeparator>();
     hpss_->prepare(rtSr);
     hpssWasActive_ = false;
-
-    ghostDipper_.prepare(rtSr);
-    ghostWasActive_ = false;
 
     spectrum_.prepare(rtSr);
 
@@ -448,7 +453,6 @@ void AudioEngine::seekToFrame(int64_t frame) {
         if (future_) future_->reset();
         if (gravity_) gravity_->reset();
         if (hpss_) hpss_->reset();
-        ghostDipper_.reset();
         spectrum_.reset();
         freqShifter_.reset();
         reverb_.reset();
@@ -475,6 +479,12 @@ void AudioEngine::updatePitchCurve(const PitchCurveArray& nodes) {
     std::lock_guard<std::mutex> lock(paramMutex_);
     pendingCurve_ = nodes;
     curveDirty_ = true;
+}
+
+void AudioEngine::updateTopoCurve(const TopoCurveArray& values) {
+    std::lock_guard<std::mutex> lock(paramMutex_);
+    pendingTopo_ = values;
+    topoDirty_ = true;
 }
 
 void AudioEngine::updateParams(const DspParams& newParams) {
@@ -664,7 +674,16 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             if (curveDirty_) {
                 activeCurve_ = pendingCurve_;
                 curveDirty_ = false;
-                if (warper_) warper_->setTargetCurve(activeCurve_, false);
+                if (warper_ && !activeParams_.curveTopoMode) {
+                    warper_->setTargetCurve(activeCurve_, false);
+                }
+            }
+            if (topoDirty_) {
+                activeTopo_ = pendingTopo_;
+                topoDirty_ = false;
+                if (warper_ && activeParams_.curveTopoMode) {
+                    warper_->setTargetTopoCurve(activeTopo_, activeParams_.curveTopoPhase, activeParams_.curveTopoMobius, false);
+                }
             }
         }
     }
@@ -686,11 +705,32 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         triggerFadeIn(sr);
     }
 
-    const bool warperNowActive = !activeParams_.bypass && isCurveModeActive(activeParams_, activeCurve_);
+    const bool warperConfigChanged =
+        (activeParams_.curveTopoMode != lastWarperTopoMode_) ||
+        (activeParams_.curveTopoMode && (
+            std::abs(activeParams_.curveTopoPhase - lastWarperTopoPhase_) > 1e-4f ||
+            activeParams_.curveTopoMobius != lastWarperTopoMobius_
+        ));
+    if (warperConfigChanged && warper_) {
+        if (activeParams_.curveTopoMode) {
+            warper_->setTargetTopoCurve(activeTopo_, activeParams_.curveTopoPhase, activeParams_.curveTopoMobius, false);
+        } else {
+            warper_->setTargetCurve(activeCurve_, false);
+        }
+        lastWarperTopoMode_ = activeParams_.curveTopoMode;
+        lastWarperTopoPhase_ = activeParams_.curveTopoPhase;
+        lastWarperTopoMobius_ = activeParams_.curveTopoMobius;
+    }
+
+    const bool warperNowActive = !activeParams_.bypass && isCurveModeActive(activeParams_, activeCurve_, activeTopo_);
     if (warperNowActive != warperWasActive_) {
         if (warper_) {
             warper_->reset();
-            warper_->setTargetCurve(activeCurve_, true);
+            if (activeParams_.curveTopoMode) {
+                warper_->setTargetTopoCurve(activeTopo_, activeParams_.curveTopoPhase, activeParams_.curveTopoMobius, true);
+            } else {
+                warper_->setTargetCurve(activeCurve_, true);
+            }
         }
         warperWasActive_ = warperNowActive;
         triggerFadeIn(sr);
@@ -710,13 +750,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         triggerFadeIn(sr);
     }
 
-    const bool ghostNowActive = !activeParams_.bypass && isGhostActive(activeParams_);
-    if (ghostNowActive != ghostWasActive_) {
-        ghostDipper_.reset();
-        ghostWasActive_ = ghostNowActive;
-    }
-
-    const bool hpssNowActive = !activeParams_.bypass && (isHpssActive(activeParams_) || ghostNowActive);
+    const bool hpssNowActive = !activeParams_.bypass && isHpssActive(activeParams_);
     if (hpssNowActive != hpssWasActive_) {
         if (hpss_) hpss_->reset();
         hpssWasActive_ = hpssNowActive;
@@ -735,7 +769,6 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (future_) future_->reset();
         if (gravity_) gravity_->reset();
         if (hpss_) hpss_->reset();
-        ghostDipper_.reset();
         spectrum_.reset();
         freqShifter_.reset();
         reverb_.reset();
@@ -767,8 +800,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         smoothedHpss_ += (p.hpssAmount - smoothedHpss_) * alpha;
         smoothedCurveDepth_ += (p.curveDepth - smoothedCurveDepth_) * alpha;
         smoothedFutureAmt_ += (p.futureAmount - smoothedFutureAmt_) * alpha;
+        smoothedFutureBright_ += (p.futureBrightnessHz - smoothedFutureBright_) * alpha;
         smoothedGravityAmt_ += (p.gravityAmount - smoothedGravityAmt_) * alpha;
-        smoothedGhostAmt_ += (p.ghostAmount - smoothedGhostAmt_) * alpha;
 
         if (std::abs(p.pitchSemitones - smoothedPitch_) < 1e-4f) smoothedPitch_ = p.pitchSemitones;
         if (std::abs(p.tempoRatio - smoothedTempo_) < 1e-4f) smoothedTempo_ = p.tempoRatio;
@@ -778,8 +811,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (std::abs(p.hpssAmount - smoothedHpss_) < 1e-4f) smoothedHpss_ = p.hpssAmount;
         if (std::abs(p.curveDepth - smoothedCurveDepth_) < 1e-4f) smoothedCurveDepth_ = p.curveDepth;
         if (std::abs(p.futureAmount - smoothedFutureAmt_) < 1e-4f) smoothedFutureAmt_ = p.futureAmount;
+        if (std::abs(p.futureBrightnessHz - smoothedFutureBright_) < 0.25f) smoothedFutureBright_ = p.futureBrightnessHz;
         if (std::abs(p.gravityAmount - smoothedGravityAmt_) < 1e-4f) smoothedGravityAmt_ = p.gravityAmount;
-        if (std::abs(p.ghostAmount - smoothedGhostAmt_) < 1e-4f) smoothedGhostAmt_ = p.ghostAmount;
 
         const float driftSt = drift_.advance(dtSec, smoothedDriftDepth_, p.driftSpeed);
         const float effPitch = std::clamp(smoothedPitch_ + driftSt, -26.0f, 26.0f);
@@ -843,7 +876,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             if (futureNowActive && future_) {
                 future_->processChunk(src, startPos, 1.0, 0.0, loop, loopS, loopE,
                                       outL_.data(), outR_.data(), block,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, 1.0f);
+                                      p.futureMode, smoothedFutureAmt_, horizonSec, 1.0f, smoothedFutureBright_);
             }
         } else if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
             const double startPos = pos;
@@ -871,7 +904,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             if (futureNowActive && future_) {
                 future_->processChunk(src, startPos, r0, rStep, loop, loopS, loopE,
                                       outL_.data(), outR_.data(), block,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_);
+                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
             }
         } else if (p.engine == static_cast<int>(EngineType::SIGNALSMITH) && ss_) {
             if (std::abs(effPitch - lastAppliedPitch_) > 1e-4f ||
@@ -906,7 +939,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             if (futureNowActive && future_ && inFrames > 0) {
                 future_->processChunk(src, ssStartPos, 1.0, 0.0, loop, loopS, loopE,
                                       inL_.data(), inR_.data(), inFrames,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_);
+                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
             }
             float* inPtrs[2] = { inL_.data(), inR_.data() };
             float* outPtrs[2] = { outL_.data(), outR_.data() };
@@ -948,7 +981,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 if (futureNowActive && future_) {
                     future_->processChunk(src, rbStartPos, 1.0, 0.0, loop, loopS, loopE,
                                           inL_.data(), inR_.data(), kFeed,
-                                          p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_);
+                                          p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
                 }
                 const float* inPtrs[2] = { inL_.data(), inR_.data() };
                 rb_->process(inPtrs, kFeed, false);
@@ -981,46 +1014,26 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             warper_->processBlock(outL_.data(), outR_.data(), block, false, smoothedCurveDepth_);
         }
 
-        // Optional Spectral Gravity (crystallization toward dominant peaks)
+        // Optional Harmonic Spectral Gravity (crystallization toward 1..3 overtone series)
         if (gravityNowActive && gravity_) {
-            gravity_->processBlock(outL_.data(), outR_.data(), block, smoothedGravityAmt_, p.gravityCenters);
+            gravity_->processBlock(outL_.data(), outR_.data(), block, smoothedGravityAmt_, p.gravityRoots);
         }
 
-        // Optional HPSS percussive / beat balance (+ Ghost envelope extraction)
-        const bool emitGhost = ghostNowActive && hpss_ != nullptr;
+        // Optional HPSS percussive / beat balance
         if (hpssNowActive && hpss_) {
-            const float gMute = (ghostNowActive && p.ghostMuteDrums) ? smoothedGhostAmt_ : 0.0f;
-            hpss_->processBlock(
-                outL_.data(), outR_.data(), block, smoothedHpss_,
-                emitGhost ? ghostEnv_.data() : nullptr, gMute
-            );
+            hpss_->processBlock(outL_.data(), outR_.data(), block, smoothedHpss_);
         }
 
         const float ceilLin = dbToLinear(p.limiterCeilingDb);
         const float gainStep = (nextGainLin - prevGainLin) / static_cast<float>(block);
         float gain = prevGainLin;
-        const float ghostFreqSign = (smoothedFreqShift_ < -1.0f) ? -1.0f : 1.0f;
         for (int32_t i = 0; i < block; ++i) {
             float l = outL_[static_cast<size_t>(i)];
             float r = outR_[static_cast<size_t>(i)];
-            float effShift = smoothedFreqShift_;
-            float effRoom = p.reverbRoom;
-            float effSqueeze = 1.0f;
-            if (emitGhost) {
-                const float ge = ghostEnv_[static_cast<size_t>(i)];
-                if (p.ghostMode == static_cast<int>(GhostMode::PITCH)) {
-                    ghostDipper_.processStereo(l, r, ge, smoothedGhostAmt_);
-                } else if (p.ghostMode == static_cast<int>(GhostMode::FREQ)) {
-                    effShift += ghostFreqSign * ge * smoothedGhostAmt_ * 38.0f;
-                } else if (p.ghostMode == static_cast<int>(GhostMode::SQUEEZE)) {
-                    effSqueeze = 1.0f - 0.72f * ge * smoothedGhostAmt_;
-                    effRoom = std::clamp(p.reverbRoom - 0.35f * ge * smoothedGhostAmt_, 0.1f, 0.98f);
-                }
-            }
-            freqShifter_.processStereo(l, r, effShift);
-            reverb_.processStereo(l, r, p.reverbMix, effRoom, p.reverbDamp);
-            l *= gain * effSqueeze;
-            r *= gain * effSqueeze;
+            freqShifter_.processStereo(l, r, smoothedFreqShift_);
+            reverb_.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
+            l *= gain;
+            r *= gain;
             if (p.limiterEnabled) {
                 limiter_.processStereo(l, r, ceilLin);
             }
@@ -1071,10 +1084,12 @@ bool AudioEngine::exportOffline(
 
     DspParams p;
     PitchCurveArray curve;
+    TopoCurveArray topo;
     {
         std::lock_guard<std::mutex> lock(paramMutex_);
         p = paramsDirty_ ? pendingParams_ : activeParams_;
         curve = curveDirty_ ? pendingCurve_ : activeCurve_;
+        topo = topoDirty_ ? pendingTopo_ : activeTopo_;
     }
 
     const int sr = master_.sampleRate;
@@ -1084,11 +1099,10 @@ bool AudioEngine::exportOffline(
     const double formantScale = std::pow(2.0, static_cast<double>(p.formantSemitones) / 12.0);
     const bool driftActive = (p.pitchModMode == static_cast<int>(PitchModMode::RANDOM)) && (p.driftDepth > 0.001f);
     const bool mbActive = isMultibandActive(p);
-    const bool curveActive = isCurveModeActive(p, curve);
+    const bool curveActive = isCurveModeActive(p, curve, topo);
     const bool futureActive = isFutureActive(p);
     const bool gravityActive = isGravityActive(p);
-    const bool ghostActive = isGhostActive(p);
-    const bool hpssActive = isHpssActive(p) || ghostActive;
+    const bool hpssActive = isHpssActive(p);
 
     OrganicPitchDrift offDrift;
     offDrift.reset();
@@ -1251,7 +1265,7 @@ bool AudioEngine::exportOffline(
 
     if (exportCancel_.load()) { outError = "Отменено"; return false; }
 
-    // Apply post-FX (future reader, pitch mod, gravity, HPSS/ghost, freq shift, reverb, gain)
+    // Apply post-FX (future reader, pitch mod, gravity, HPSS, freq shift, reverb, gain)
     if (!p.bypass) {
         if (futureActive && !rendered.empty()) {
             FutureReader fut;
@@ -1264,7 +1278,7 @@ bool AudioEngine::exportOffline(
                 fut.processChunk(
                     rendered, static_cast<double>(i), 1.0, 0.0, false, 0, n,
                     rendered.left.data() + i, rendered.right.data() + i, count,
-                    p.futureMode, p.futureAmount, horizonSec, 1.0f
+                    p.futureMode, p.futureAmount, horizonSec, 1.0f, p.futureBrightnessHz
                 );
             }
         }
@@ -1294,7 +1308,11 @@ bool AudioEngine::exportOffline(
         } else if (curveActive && !rendered.empty()) {
             SpectralPitchWarper warper;
             warper.prepare(sr, 512); // 87.5% overlap for offline quality
-            warper.setTargetCurve(curve, true);
+            if (p.curveTopoMode) {
+                warper.setTargetTopoCurve(topo, p.curveTopoPhase, p.curveTopoMobius, true);
+            } else {
+                warper.setTargetCurve(curve, true);
+            }
             size_t lat = static_cast<size_t>(std::max(0, warper.totalLatency()));
             if (lat > 0) {
                 rendered.left.insert(rendered.left.end(), lat, 0.0f);
@@ -1325,7 +1343,7 @@ bool AudioEngine::exportOffline(
             for (int64_t i = 0; i < n; i += kSubBlock) {
                 if (exportCancel_.load()) { outError = "Отменено"; return false; }
                 const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
-                grav.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.gravityAmount, p.gravityCenters);
+                grav.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.gravityAmount, p.gravityRoots);
             }
             if (lat > 0 && rendered.left.size() > lat) {
                 rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));
@@ -1333,9 +1351,6 @@ bool AudioEngine::exportOffline(
             }
         }
 
-        constexpr int64_t kGhostDecim = 16;
-        std::vector<float> offGhostEnv;
-        const int64_t preTailFrames = rendered.frames();
         if (hpssActive && !rendered.empty()) {
             HpssSeparator hpss;
             hpss.prepare(sr);
@@ -1344,27 +1359,11 @@ bool AudioEngine::exportOffline(
                 rendered.left.insert(rendered.left.end(), lat, 0.0f);
                 rendered.right.insert(rendered.right.end(), lat, 0.0f);
             }
-            if (ghostActive) {
-                offGhostEnv.assign(static_cast<size_t>((preTailFrames + kGhostDecim - 1) / kGhostDecim + 1), 0.0f);
-            }
-            std::vector<float> tmpGhost(static_cast<size_t>(kSubBlock), 0.0f);
-            const float gMute = (ghostActive && p.ghostMuteDrums) ? p.ghostAmount : 0.0f;
             const int64_t n = rendered.frames();
             for (int64_t i = 0; i < n; i += kSubBlock) {
                 if (exportCancel_.load()) { outError = "Отменено"; return false; }
                 const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
-                hpss.processBlock(
-                    rendered.left.data() + i, rendered.right.data() + i, count, p.hpssAmount,
-                    ghostActive ? tmpGhost.data() : nullptr, gMute
-                );
-                if (ghostActive) {
-                    for (int32_t k = 0; k < count; ++k) {
-                        int64_t aligned = (i + k) - static_cast<int64_t>(lat);
-                        if (aligned >= 0 && aligned < preTailFrames && (aligned % kGhostDecim == 0)) {
-                            offGhostEnv[static_cast<size_t>(aligned / kGhostDecim)] = tmpGhost[static_cast<size_t>(k)];
-                        }
-                    }
-                }
+                hpss.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.hpssAmount);
                 exportProgress_.store(0.68f + 0.05f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
             }
             if (lat > 0 && rendered.left.size() > lat) {
@@ -1384,38 +1383,16 @@ bool AudioEngine::exportOffline(
         fs.prepare(sr);
         FdnReverb rev;
         rev.prepare(sr);
-        GhostPitchDipper offDipper;
-        if (ghostActive && p.ghostMode == static_cast<int>(GhostMode::PITCH)) {
-            offDipper.prepare(sr);
-        }
 
         float gain = dbToLinear(p.gainDb);
-        const float ghostFreqSign = (p.freqShiftHz < -1.0f) ? -1.0f : 1.0f;
-        const bool hasGhostEnv = ghostActive && !offGhostEnv.empty();
-        const int64_t n = rendered.frames();
+        int64_t n = rendered.frames();
         for (int64_t i = 0; i < n; ++i) {
             float l = rendered.left[static_cast<size_t>(i)];
             float r = rendered.right[static_cast<size_t>(i)];
-            float effShift = p.freqShiftHz;
-            float effRoom = p.reverbRoom;
-            float effSqueeze = 1.0f;
-            if (hasGhostEnv && i < preTailFrames) {
-                const size_t gi = static_cast<size_t>(i / kGhostDecim);
-                const float gf = static_cast<float>(i % kGhostDecim) / static_cast<float>(kGhostDecim);
-                const float ge = offGhostEnv[gi] + (offGhostEnv[std::min(gi + 1, offGhostEnv.size() - 1)] - offGhostEnv[gi]) * gf;
-                if (p.ghostMode == static_cast<int>(GhostMode::PITCH)) {
-                    offDipper.processStereo(l, r, ge, p.ghostAmount);
-                } else if (p.ghostMode == static_cast<int>(GhostMode::FREQ)) {
-                    effShift += ghostFreqSign * ge * p.ghostAmount * 38.0f;
-                } else if (p.ghostMode == static_cast<int>(GhostMode::SQUEEZE)) {
-                    effSqueeze = 1.0f - 0.72f * ge * p.ghostAmount;
-                    effRoom = std::clamp(p.reverbRoom - 0.35f * ge * p.ghostAmount, 0.1f, 0.98f);
-                }
-            }
-            fs.processStereo(l, r, effShift);
-            rev.processStereo(l, r, p.reverbMix, effRoom, p.reverbDamp);
-            rendered.left[static_cast<size_t>(i)] = l * gain * effSqueeze;
-            rendered.right[static_cast<size_t>(i)] = r * gain * effSqueeze;
+            fs.processStereo(l, r, p.freqShiftHz);
+            rev.processStereo(l, r, p.reverbMix, p.reverbRoom, p.reverbDamp);
+            rendered.left[static_cast<size_t>(i)] = l * gain;
+            rendered.right[static_cast<size_t>(i)] = r * gain;
         }
     }
 
