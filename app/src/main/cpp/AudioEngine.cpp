@@ -176,7 +176,9 @@ void AudioEngine::openStream(int sampleRate) {
         int32_t burst = stream_->getFramesPerBurst();
         int32_t cap = stream_->getBufferCapacityInFrames();
         if (burst > 0 && cap > 0) {
-            int32_t target = std::max(burst * 8, 2048);
+            const int32_t streamSr = (stream_->getSampleRate() > 0) ? stream_->getSampleRate() : sampleRate;
+            const int32_t targetMs = static_cast<int32_t>((static_cast<int64_t>(streamSr) * 90) / 1000);
+            const int32_t target = std::max({burst * 4, targetMs, 2048});
             stream_->setBufferSizeInFrames(std::min(target, cap));
         }
         stream_->requestStart();
@@ -190,9 +192,32 @@ bool AudioEngine::isMultibandActive(const DspParams& p) {
             std::abs(p.bandHighSt) > 0.005f);
 }
 
+int64_t AudioEngine::masterToRtFrame(int64_t masterFrame) const {
+    const int64_t mt = totalFrames_.load();
+    const int64_t rt = rtTotalFrames_.load();
+    if (mt <= 0 || rt <= 0) return 0;
+    if (mt == rt) return std::clamp<int64_t>(masterFrame, 0, rt - 1);
+    const double scaled = static_cast<double>(masterFrame) * static_cast<double>(rt) / static_cast<double>(mt);
+    return std::clamp<int64_t>(static_cast<int64_t>(std::llround(scaled)), 0, rt - 1);
+}
+
+int64_t AudioEngine::rtToMasterFrame(int64_t rtFrame) const {
+    const int64_t mt = totalFrames_.load();
+    const int64_t rt = rtTotalFrames_.load();
+    if (mt <= 0 || rt <= 0) return 0;
+    if (mt == rt) return std::clamp<int64_t>(rtFrame, 0, mt);
+    const double scaled = static_cast<double>(rtFrame) * static_cast<double>(mt) / static_cast<double>(rt);
+    return std::clamp<int64_t>(static_cast<int64_t>(std::llround(scaled)), 0, mt);
+}
+
 bool AudioEngine::isCurveModeActive(const DspParams& p, const PitchCurveArray& curve) {
     return p.pitchModMode == static_cast<int>(PitchModMode::CURVE) &&
            SpectralPitchWarper::isCurveActive(curve);
+}
+
+bool AudioEngine::isTransientActive(const DspParams& p) {
+    return p.transientMode != static_cast<int>(TransientMode::OFF) &&
+           std::abs(p.transientAmount) > 0.005f;
 }
 
 bool AudioEngine::needsStructuralRebuild(const DspParams& a, const DspParams& b) {
@@ -257,10 +282,13 @@ bool AudioEngine::loadFile(
     SincResampler::warmUpRealtimeTable();
 
     std::lock_guard<std::mutex> lock(dspMutex_);
+    preview_.clear();
     bool ok = AudioFileIO::loadAudioFile(path, extLower, master_, trackInfo_, outError);
     if (!ok) {
         masterSampleRate_.store(0);
         totalFrames_.store(0);
+        rtSampleRate_.store(0);
+        rtTotalFrames_.store(0);
         return false;
     }
 
@@ -273,13 +301,31 @@ bool AudioEngine::loadFile(
     masterSampleRate_.store(master_.sampleRate);
     totalFrames_.store(master_.frames());
 
+    // Build <= 48 kHz preview buffer for smooth real-time playback; master_ stays untouched for export.
+    int rtSr = master_.sampleRate;
+    int64_t rtTotal = master_.frames();
+    if (master_.sampleRate > 48000 && !master_.empty()) {
+        const int targetRtSr = (master_.sampleRate % 44100 == 0) ? 44100 : 48000;
+        SincResampler::resampleOffline(master_.left, preview_.left, master_.sampleRate, targetRtSr, 32);
+        SincResampler::resampleOffline(master_.right, preview_.right, master_.sampleRate, targetRtSr, 32);
+        preview_.sampleRate = targetRtSr;
+        if (!preview_.empty() && preview_.left.size() == preview_.right.size()) {
+            rtSr = preview_.sampleRate;
+            rtTotal = preview_.frames();
+        } else {
+            preview_.clear();
+        }
+    }
+    rtSampleRate_.store(rtSr);
+    rtTotalFrames_.store(rtTotal);
+
     readPos_.store(0.0);
     pendingSeek_.store(-1);
     pendingFadeIn_.store(true);
     ssFracAccum_ = 0.0;
     loopEnabled_.store(false);
     loopStart_.store(0);
-    loopEnd_.store(master_.frames());
+    loopEnd_.store(rtTotal);
 
     {
         std::lock_guard<std::mutex> pl(paramMutex_);
@@ -305,43 +351,50 @@ bool AudioEngine::loadFile(
     smoothedFreqShift_ = activeParams_.freqShiftHz;
     smoothedDriftDepth_ = (activeParams_.pitchModMode == static_cast<int>(PitchModMode::RANDOM))
         ? activeParams_.driftDepth : 0.0f;
+    smoothedTransient_ = activeParams_.transientAmount;
     prevDriftSt_ = 0.0f;
     lastAppliedPitch_ = 999.0f;
     lastAppliedTempo_ = -1.0f;
     lastAppliedFormant_ = 999.0f;
+    mainEngineWasNeutral_ = true;
 
     rb_.reset();
     ss_.reset();
     if (activeParams_.engine == static_cast<int>(EngineType::SIGNALSMITH)) {
-        ss_ = createSignalsmith(master_.sampleRate, activeParams_);
+        ss_ = createSignalsmith(rtSr, activeParams_);
     } else if (activeParams_.engine != static_cast<int>(EngineType::TAPE_SINC)) {
-        rb_ = createRubberBand(master_.sampleRate, activeParams_);
+        rb_ = createRubberBand(rtSr, activeParams_);
     }
 
     mb_ = std::make_unique<MultibandPitchShifter>();
-    mb_->prepare(master_.sampleRate, false);
+    mb_->prepare(rtSr, false);
     mbWasActive_ = false;
 
     warper_ = std::make_unique<SpectralPitchWarper>();
-    warper_->prepare(master_.sampleRate, 1024);
+    warper_->prepare(rtSr, 1024);
     warper_->setTargetCurve(activeCurve_, true);
     warperWasActive_ = false;
 
-    freqShifter_.prepare(master_.sampleRate);
-    reverb_.prepare(master_.sampleRate);
+    transient_ = std::make_unique<TransientProcessor>();
+    transient_->prepare(rtSr);
+    transientWasActive_ = false;
+    lastTransientMode_ = activeParams_.transientMode;
+
+    freqShifter_.prepare(rtSr);
+    reverb_.prepare(rtSr);
     drift_.reset();
-    limiter_.prepare(master_.sampleRate);
-    triggerFadeIn(master_.sampleRate);
-    openStream(master_.sampleRate);
+    limiter_.prepare(rtSr);
+    triggerFadeIn(rtSr);
+    openStream(rtSr);
     return true;
 }
 
 void AudioEngine::setPlaying(bool play) {
-    int64_t total = totalFrames_.load();
-    if (total <= 0) return;
+    int64_t rtTotal = rtTotalFrames_.load();
+    if (rtTotal <= 0) return;
     if (play) {
         if (exporting_.load()) return;
-        if (readPos_.load() >= static_cast<double>(std::max<int64_t>(0, total - 2))) {
+        if (readPos_.load() >= static_cast<double>(std::max<int64_t>(0, rtTotal - 2))) {
             pendingSeek_.store(0);
         }
         pendingFadeIn_.store(true);
@@ -350,9 +403,8 @@ void AudioEngine::setPlaying(bool play) {
 }
 
 void AudioEngine::seekToFrame(int64_t frame) {
-    int64_t total = totalFrames_.load();
-    if (total <= 0) return;
-    int64_t clamped = std::clamp<int64_t>(frame, 0, total - 1);
+    if (rtTotalFrames_.load() <= 0) return;
+    int64_t clamped = masterToRtFrame(frame);
     if (playing_.load() || exporting_.load()) {
         pendingSeek_.store(clamped);
     } else {
@@ -364,6 +416,7 @@ void AudioEngine::seekToFrame(int64_t frame) {
         if (ss_) ss_->reset();
         if (mb_) mb_->reset();
         if (warper_) warper_->reset();
+        if (transient_) transient_->reset();
         freqShifter_.reset();
         reverb_.reset();
         pendingFadeIn_.store(true);
@@ -371,9 +424,15 @@ void AudioEngine::seekToFrame(int64_t frame) {
 }
 
 void AudioEngine::setLoop(bool enabled, int64_t startFrame, int64_t endFrame) {
-    int64_t total = totalFrames_.load();
-    int64_t s = std::clamp<int64_t>(startFrame, 0, std::max<int64_t>(0, total - 1));
-    int64_t e = std::clamp<int64_t>(endFrame, s + 1, std::max<int64_t>(1, total));
+    const int64_t mt = totalFrames_.load();
+    const int64_t rt = rtTotalFrames_.load();
+    if (mt <= 0 || rt <= 0) {
+        loopEnabled_.store(false);
+        return;
+    }
+    const int64_t s = masterToRtFrame(startFrame);
+    const int64_t rawE = (endFrame >= mt) ? rt : masterToRtFrame(endFrame);
+    const int64_t e = std::clamp<int64_t>(rawE, s + 1, std::max<int64_t>(1, rt));
     loopStart_.store(s);
     loopEnd_.store(e);
     loopEnabled_.store(enabled);
@@ -386,7 +445,7 @@ void AudioEngine::updatePitchCurve(const PitchCurveArray& nodes) {
 }
 
 void AudioEngine::updateParams(const DspParams& newParams) {
-    int sr = masterSampleRate_.load();
+    int sr = rtSampleRate_.load();
     bool needBuild = false;
     std::unique_ptr<RB> oldRb;
     std::unique_ptr<SS> oldSs;
@@ -434,8 +493,8 @@ bool AudioEngine::startLiveRecord(const std::string& wavPath, std::string& outEr
         outError = "Запись уже идёт";
         return false;
     }
-    int sr = masterSampleRate_.load();
-    if (sr <= 0 || totalFrames_.load() <= 0) {
+    int sr = rtSampleRate_.load();
+    if (sr <= 0 || rtTotalFrames_.load() <= 0) {
         outError = "Сначала откройте аудиофайл";
         return false;
     }
@@ -541,7 +600,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         return oboe::DataCallbackResult::Continue;
     }
 
-    const int sr = std::max(8000, master_.sampleRate);
+    const AudioBufferStereo& src = preview_.empty() ? master_ : preview_;
+    if (src.empty()) {
+        return oboe::DataCallbackResult::Continue;
+    }
+    const int sr = std::max(8000, src.sampleRate);
 
     if (pendingFadeIn_.exchange(false)) {
         triggerFadeIn(sr);
@@ -600,6 +663,15 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         triggerFadeIn(sr);
     }
 
+    const bool transientNowActive = !activeParams_.bypass && isTransientActive(activeParams_);
+    if (transientNowActive != transientWasActive_ ||
+        (transientNowActive && activeParams_.transientMode != lastTransientMode_)) {
+        if (transient_) transient_->reset();
+        transientWasActive_ = transientNowActive;
+        lastTransientMode_ = activeParams_.transientMode;
+        triggerFadeIn(sr);
+    }
+
     double pos = readPos_.load();
     int64_t seekTarget = pendingSeek_.exchange(-1);
     if (seekTarget >= 0) {
@@ -609,12 +681,13 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (ss_) ss_->reset();
         if (mb_) mb_->reset();
         if (warper_) warper_->reset();
+        if (transient_) transient_->reset();
         freqShifter_.reset();
         reverb_.reset();
         triggerFadeIn(sr);
     }
 
-    const int64_t total = master_.frames();
+    const int64_t total = src.frames();
     const bool loop = loopEnabled_.load();
     const int64_t loopS = loopStart_.load();
     const int64_t loopE = std::min(loopEnd_.load(), total);
@@ -636,12 +709,14 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         smoothedGainDb_ += (p.gainDb - smoothedGainDb_) * alpha;
         smoothedFreqShift_ += (p.freqShiftHz - smoothedFreqShift_) * alpha;
         smoothedDriftDepth_ += (targetDriftDepth - smoothedDriftDepth_) * alpha;
+        smoothedTransient_ += (p.transientAmount - smoothedTransient_) * alpha;
 
         if (std::abs(p.pitchSemitones - smoothedPitch_) < 1e-4f) smoothedPitch_ = p.pitchSemitones;
         if (std::abs(p.tempoRatio - smoothedTempo_) < 1e-4f) smoothedTempo_ = p.tempoRatio;
         if (std::abs(p.gainDb - smoothedGainDb_) < 1e-4f) smoothedGainDb_ = p.gainDb;
         if (std::abs(p.freqShiftHz - smoothedFreqShift_) < 1e-4f) smoothedFreqShift_ = p.freqShiftHz;
         if (std::abs(targetDriftDepth - smoothedDriftDepth_) < 1e-4f) smoothedDriftDepth_ = targetDriftDepth;
+        if (std::abs(p.transientAmount - smoothedTransient_) < 1e-4f) smoothedTransient_ = p.transientAmount;
 
         const float driftSt = drift_.advance(dtSec, smoothedDriftDepth_, p.driftSpeed);
         const float effPitch = std::clamp(smoothedPitch_ + driftSt, -26.0f, 26.0f);
@@ -652,8 +727,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 int64_t idx = static_cast<int64_t>(pos);
                 if (loop && idx >= loopE) { pos = static_cast<double>(loopS); idx = loopS; }
                 if (idx >= total) { playing_.store(false); break; }
-                float l = master_.left[static_cast<size_t>(idx)];
-                float r = master_.right[static_cast<size_t>(idx)];
+                float l = src.left[static_cast<size_t>(idx)];
+                float r = src.right[static_cast<size_t>(idx)];
                 if (fadeGain_ < 1.0f) {
                     fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep_);
                     l *= fadeGain_;
@@ -667,7 +742,40 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             continue;
         }
 
-        if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
+        const bool mainEngineNeutral =
+            std::abs(effPitch) < 1e-4f &&
+            std::abs(smoothedTempo_ - 1.0f) < 1e-4f &&
+            std::abs(p.pitchSemitones) < 1e-4f &&
+            std::abs(p.tempoRatio - 1.0f) < 1e-4f &&
+            std::abs(p.formantSemitones) < 1e-4f &&
+            targetDriftDepth < 1e-4f;
+
+        if (mainEngineNeutral != mainEngineWasNeutral_) {
+            ssFracAccum_ = 0.0;
+            if (rb_) rb_->reset();
+            if (ss_) ss_->reset();
+            lastAppliedPitch_ = 999.0f;
+            lastAppliedTempo_ = -1.0f;
+            lastAppliedFormant_ = 999.0f;
+            mainEngineWasNeutral_ = mainEngineNeutral;
+            triggerFadeIn(sr);
+        }
+
+        if (mainEngineNeutral) {
+            for (int32_t i = 0; i < block; ++i) {
+                int64_t idx = static_cast<int64_t>(pos);
+                if (loop && idx >= loopE) { pos = static_cast<double>(loopS); idx = loopS; }
+                if (idx < total) {
+                    outL_[static_cast<size_t>(i)] = src.left[static_cast<size_t>(idx)];
+                    outR_[static_cast<size_t>(i)] = src.right[static_cast<size_t>(idx)];
+                    pos += 1.0;
+                } else {
+                    outL_[static_cast<size_t>(i)] = 0.0f;
+                    outR_[static_cast<size_t>(i)] = 0.0f;
+                    playing_.store(false);
+                }
+            }
+        } else if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
             const double driftRatio0 = std::pow(2.0, static_cast<double>(prevDriftSt_) / 12.0);
             const double driftRatio1 = std::pow(2.0, static_cast<double>(driftSt) / 12.0);
             const double r0 = std::clamp(static_cast<double>(prevTempo) * driftRatio0, 0.2, 3.5);
@@ -684,8 +792,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                     playing_.store(false);
                     break;
                 }
-                outL_[static_cast<size_t>(i)] = SincResampler::sampleRealtime(master_.left, pos, rate);
-                outR_[static_cast<size_t>(i)] = SincResampler::sampleRealtime(master_.right, pos, rate);
+                outL_[static_cast<size_t>(i)] = SincResampler::sampleRealtime(src.left, pos, rate);
+                outR_[static_cast<size_t>(i)] = SincResampler::sampleRealtime(src.right, pos, rate);
                 pos += rate;
                 rate += rStep;
             }
@@ -709,8 +817,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 int64_t idx = static_cast<int64_t>(pos);
                 if (loop && idx >= loopE) { pos = static_cast<double>(loopS); idx = loopS; }
                 if (idx < total) {
-                    inL_[static_cast<size_t>(i)] = master_.left[static_cast<size_t>(idx)];
-                    inR_[static_cast<size_t>(i)] = master_.right[static_cast<size_t>(idx)];
+                    inL_[static_cast<size_t>(i)] = src.left[static_cast<size_t>(idx)];
+                    inR_[static_cast<size_t>(i)] = src.right[static_cast<size_t>(idx)];
                     pos += 1.0;
                 } else {
                     inL_[static_cast<size_t>(i)] = 0.0f;
@@ -745,8 +853,8 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                     int64_t idx = static_cast<int64_t>(pos);
                     if (loop && idx >= loopE) { pos = static_cast<double>(loopS); idx = loopS; }
                     if (idx < total) {
-                        inL_[static_cast<size_t>(i)] = master_.left[static_cast<size_t>(idx)];
-                        inR_[static_cast<size_t>(i)] = master_.right[static_cast<size_t>(idx)];
+                        inL_[static_cast<size_t>(i)] = src.left[static_cast<size_t>(idx)];
+                        inR_[static_cast<size_t>(i)] = src.right[static_cast<size_t>(idx)];
                         pos += 1.0;
                     } else {
                         inL_[static_cast<size_t>(i)] = 0.0f;
@@ -778,6 +886,11 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             mb_->processBlock(outL_.data(), outR_.data(), block, p.bandLowSt, p.bandMidSt, p.bandHighSt, false);
         } else if (warperNowActive && warper_) {
             warper_->processBlock(outL_.data(), outR_.data(), block, false);
+        }
+
+        // Optional transient / beat shaper (Wideband, 3-band, or HPSS)
+        if (transientNowActive && transient_) {
+            transient_->processBlock(outL_.data(), outR_.data(), block, p.transientMode, smoothedTransient_);
         }
 
         const float ceilLin = dbToLinear(p.limiterCeilingDb);
@@ -854,6 +967,7 @@ bool AudioEngine::exportOffline(
     const bool driftActive = (p.pitchModMode == static_cast<int>(PitchModMode::RANDOM)) && (p.driftDepth > 0.001f);
     const bool mbActive = isMultibandActive(p);
     const bool curveActive = isCurveModeActive(p, curve);
+    const bool transientActive = isTransientActive(p);
 
     OrganicPitchDrift offDrift;
     offDrift.reset();
@@ -1055,6 +1169,27 @@ bool AudioEngine::exportOffline(
                 int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
                 warper.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, true);
                 exportProgress_.store(0.60f + 0.08f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
+            }
+            if (lat > 0 && rendered.left.size() > lat) {
+                rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));
+                rendered.right.erase(rendered.right.begin(), rendered.right.begin() + static_cast<ptrdiff_t>(lat));
+            }
+        }
+
+        if (transientActive && !rendered.empty()) {
+            TransientProcessor tp;
+            tp.prepare(sr);
+            const size_t lat = static_cast<size_t>(std::max(0, tp.latencyForMode(p.transientMode)));
+            if (lat > 0) {
+                rendered.left.insert(rendered.left.end(), lat, 0.0f);
+                rendered.right.insert(rendered.right.end(), lat, 0.0f);
+            }
+            const int64_t n = rendered.frames();
+            for (int64_t i = 0; i < n; i += kSubBlock) {
+                if (exportCancel_.load()) { outError = "Отменено"; return false; }
+                const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
+                tp.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.transientMode, p.transientAmount);
+                exportProgress_.store(0.68f + 0.05f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
             }
             if (lat > 0 && rendered.left.size() > lat) {
                 rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));

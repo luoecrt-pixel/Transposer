@@ -352,6 +352,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     field == "bandLow" -> String.format("%.1f", ui.dsp.bandLowSt)
                     field == "bandMid" -> String.format("%.1f", ui.dsp.bandMidSt)
                     field == "bandHigh" -> String.format("%.1f", ui.dsp.bandHighSt)
+                    field == "transient" -> "${(ui.dsp.transientAmount * 100f).roundToInt()}"
                     field.startsWith("cf_") && node != null -> node.freqHz.roundToInt().toString()
                     field.startsWith("cg_") && node != null -> String.format("%.1f", node.gainSt)
                     field.startsWith("cq_") && node != null -> String.format("%.2f", node.q)
@@ -366,6 +367,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
             field == "bandLow" -> "Низ < 300 Гц (−12..+12 ст)"
             field == "bandMid" -> "Середина 300–3к Гц (−12..+12 ст)"
             field == "bandHigh" -> "Верх > 3 кГц (−12..+12 ст)"
+            field == "transient" -> "Удары / атаки (−100..+100%)"
             field.startsWith("cf_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: частота (20..20000 Гц)"
             field.startsWith("cg_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: сдвиг (−12..+12 ст)"
             field.startsWith("cq_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: ширина Q (0.15..8.0)"
@@ -373,7 +375,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
         }
         val allowNegative = field == "pitch" || field == "freq" ||
             field == "bandLow" || field == "bandMid" || field == "bandHigh" ||
-            field.startsWith("cg_")
+            field == "transient" || field.startsWith("cg_")
         AlertDialog(
             onDismissRequest = { editField = null },
             title = { Text(title) },
@@ -413,6 +415,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                             field == "bandLow" -> vm.updateDsp { it.copy(bandLowSt = v.coerceIn(-12f, 12f)) }
                             field == "bandMid" -> vm.updateDsp { it.copy(bandMidSt = v.coerceIn(-12f, 12f)) }
                             field == "bandHigh" -> vm.updateDsp { it.copy(bandHighSt = v.coerceIn(-12f, 12f)) }
+                            field == "transient" -> vm.updateDsp { it.copy(transientAmount = (v / 100f).coerceIn(-1f, 1f)) }
                             field.startsWith("cf_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(freqHz = v) }
                             field.startsWith("cg_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(gainSt = v) }
                             field.startsWith("cq_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(q = v) }
@@ -590,13 +593,13 @@ private fun ProScreenContent(
         Spacer(Modifier.height(4.dp))
         Row(
             Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             PitchModMode.entries.forEach { mode ->
                 FilterChip(
                     selected = dsp.pitchModMode == mode,
                     onClick = { vm.updateDsp { it.copy(pitchModMode = mode) } },
-                    label = { Text(mode.label, fontSize = 12.sp) }
+                    label = { Text(mode.label, fontSize = 11.5.sp, maxLines = 1) }
                 )
             }
         }
@@ -667,6 +670,40 @@ private fun ProScreenContent(
                 )
             }
             PitchModMode.OFF -> Unit
+        }
+        HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        Text("Удары / атаки", fontWeight = FontWeight.Medium, fontSize = 13.sp)
+        Text(
+            dsp.transientMode.desc,
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            TransientMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = dsp.transientMode == mode,
+                    onClick = { vm.updateDsp { it.copy(transientMode = mode) } },
+                    label = { Text(mode.label, fontSize = 11.5.sp, maxLines = 1) }
+                )
+            }
+        }
+        if (dsp.transientMode != TransientMode.OFF) {
+            val pct = (dsp.transientAmount * 100f).roundToInt()
+            EffectSlider(
+                title = "Выраженность",
+                desc = "Влево — мягче и тише удары, вправо — резче и острее.",
+                valueText = if (pct == 0) "0%" else String.format("%+d%%", pct),
+                onValueClick = { onEditField("transient") },
+                value = dsp.transientAmount,
+                range = -1f..1f,
+                onChange = { v -> vm.updateDsp { it.copy(transientAmount = v) } },
+                onReset = { vm.updateDsp { it.copy(transientAmount = 0f) } }
+            )
         }
         HorizontalDivider(color = BgDark, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
         EffectSlider(

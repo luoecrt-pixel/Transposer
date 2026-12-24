@@ -99,6 +99,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun loadUri(uri: Uri) {
         if (_ui.value.isExporting || _ui.value.isLoading || _ui.value.isLiveRecording || recordStopping) return
         val ctx = getApplication<Application>()
+        val fileName = runCatching { queryDisplayName(uri) }.getOrNull() ?: "audio"
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val safeExt = ext.filter { it.isLetterOrDigit() }.ifEmpty { "bin" }
+        if (safeExt in UNSUPPORTED_EXTS) {
+            val msg = when (safeExt) {
+                "dsf", "dff" -> "Формат DSD (.$safeExt) не поддерживается"
+                "ape" -> "Формат Monkey's Audio (.ape) не поддерживается"
+                else -> "Формат .$safeExt не поддерживается (нужен WAV, FLAC, MP3, M4A, OGG или OPUS)"
+            }
+            _ui.update { it.copy(statusMessage = msg) }
+            return
+        }
+        NativeAudioBridge.nativeSetPlaying(false)
         _ui.update { it.copy(isLoading = true, statusMessage = null, isPlaying = false, isLiveRecording = false) }
         viewModelScope.launch(Dispatchers.IO) {
             var rawFile: File? = null
@@ -109,9 +122,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         f.delete()
                     }
                 }
-                val fileName = queryDisplayName(uri) ?: "audio"
-                val ext = fileName.substringAfterLast('.', "").lowercase()
-                val safeExt = ext.filter { it.isLetterOrDigit() }.ifEmpty { "bin" }
                 val inFile = File(ctx.cacheDir, "src_input.$safeExt")
                 rawFile = inFile
                 ctx.contentResolver.openInputStream(uri)?.use { input ->
@@ -530,7 +540,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             driftSpeed = d.driftSpeed,
             bandLowSt = d.bandLowSt,
             bandMidSt = d.bandMidSt,
-            bandHighSt = d.bandHighSt
+            bandHighSt = d.bandHighSt,
+            transientMode = d.transientMode.id,
+            transientAmount = d.transientAmount
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -573,6 +585,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("bandLowSt", s.bandLowSt.toDouble())
                 put("bandMidSt", s.bandMidSt.toDouble())
                 put("bandHighSt", s.bandHighSt.toDouble())
+                put("transientMode", s.transientMode.id)
+                put("transientAmount", s.transientAmount.toDouble())
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -643,7 +657,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 bandLowSt = o.optDouble("bandLowSt", 0.0).toFloat().coerceIn(-12f, 12f),
                                 bandMidSt = o.optDouble("bandMidSt", 0.0).toFloat().coerceIn(-12f, 12f),
                                 bandHighSt = o.optDouble("bandHighSt", 0.0).toFloat().coerceIn(-12f, 12f),
-                                curveNodes = parseCurveNodes(o.optJSONArray("curveNodes"))
+                                curveNodes = parseCurveNodes(o.optJSONArray("curveNodes")),
+                                transientMode = TransientMode.entries.firstOrNull {
+                                    it.id == o.optInt("transientMode", 0)
+                                } ?: TransientMode.OFF,
+                                transientAmount = o.optDouble("transientAmount", 0.0).toFloat().coerceIn(-1f, 1f)
                             )
                         )
                     )
@@ -679,5 +697,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (idx >= 0 && c.moveToFirst()) return c.getString(idx)
         }
         return uri.lastPathSegment
+    }
+
+    companion object {
+        private val UNSUPPORTED_EXTS = setOf(
+            "ape", "dsf", "dff", "wv", "cue", "iso", "sacd",
+            "tta", "tak", "mpc", "shn", "mid", "midi", "m3u", "m3u8"
+        )
     }
 }

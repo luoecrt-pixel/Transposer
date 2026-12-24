@@ -46,7 +46,9 @@ object NativeAudioBridge {
         driftSpeed: Float,
         bandLowSt: Float,
         bandMidSt: Float,
-        bandHighSt: Float
+        bandHighSt: Float,
+        transientMode: Int,
+        transientAmount: Float
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)

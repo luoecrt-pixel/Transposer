@@ -58,7 +58,8 @@ public:
     void seekToFrame(int64_t frame);
     int64_t getCurrentFrame() const {
         int64_t ps = pendingSeek_.load();
-        return (ps >= 0) ? ps : static_cast<int64_t>(readPos_.load());
+        int64_t rtFrame = (ps >= 0) ? ps : static_cast<int64_t>(readPos_.load());
+        return rtToMasterFrame(rtFrame);
     }
     int64_t getTotalFrames() const { return totalFrames_.load(); }
     AudioTrackInfo getTrackInfo() const { return trackInfo_; }
@@ -98,8 +99,12 @@ private:
     void triggerFadeIn(int sampleRate);
     void recordWriterLoop(std::string wavPath, int sampleRate);
 
+    int64_t masterToRtFrame(int64_t masterFrame) const;
+    int64_t rtToMasterFrame(int64_t rtFrame) const;
+
     static bool isMultibandActive(const DspParams& p);
     static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve);
+    static bool isTransientActive(const DspParams& p);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
@@ -107,9 +112,12 @@ private:
 
     std::shared_ptr<oboe::AudioStream> stream_;
     AudioBufferStereo master_;
+    AudioBufferStereo preview_; // <= 48 kHz copy for real-time playback when master_ > 48 kHz
     AudioTrackInfo trackInfo_;
     std::atomic<int> masterSampleRate_{0};
     std::atomic<int64_t> totalFrames_{0};
+    std::atomic<int> rtSampleRate_{0};
+    std::atomic<int64_t> rtTotalFrames_{0};
 
     std::mutex dspMutex_;
     std::mutex paramMutex_;
@@ -128,6 +136,10 @@ private:
     bool mbWasActive_ = false;
     std::unique_ptr<SpectralPitchWarper> warper_;
     bool warperWasActive_ = false;
+    std::unique_ptr<TransientProcessor> transient_;
+    bool transientWasActive_ = false;
+    int lastTransientMode_ = 0;
+    bool mainEngineWasNeutral_ = true;
 
     // Off-thread staged & retired stretchers (never allocated/freed on audio thread)
     std::unique_ptr<RB> stagedRb_;
@@ -142,6 +154,7 @@ private:
     float smoothedGainDb_ = 0.0f;
     float smoothedFreqShift_ = 0.0f;
     float smoothedDriftDepth_ = 0.0f;
+    float smoothedTransient_ = 0.0f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;

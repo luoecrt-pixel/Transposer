@@ -115,7 +115,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jfloat gainDb, jboolean limiterEnabled, jfloat ceilingDb, jboolean bypass,
     jfloat freqShiftHz,
     jint pitchModMode, jfloat driftDepth, jfloat driftSpeed,
-    jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt
+    jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt,
+    jint transientMode, jfloat transientAmount
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -141,6 +142,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.bandLowSt = bandLowSt;
     p.bandMidSt = bandMidSt;
     p.bandHighSt = bandHighSt;
+    p.transientMode = std::clamp(static_cast<int>(transientMode), 0, 3);
+    p.transientAmount = std::clamp(static_cast<float>(transientAmount), -1.0f, 1.0f);
     gEngine->updateParams(p);
 }
 

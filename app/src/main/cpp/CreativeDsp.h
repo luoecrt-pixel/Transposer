@@ -758,3 +758,420 @@ private:
     std::atomic<size_t> head_{0};
     std::atomic<size_t> tail_{0};
 };
+
+
+// ---------------- Transient / Beat Shaping (Wideband, 3-band, HPSS) ----------------
+
+class TransientEnvelopeDetector {
+public:
+    void prepare(int sampleRate, float fastAtkMs = 1.0f, float fastRelMs = 20.0f,
+                 float slowAtkMs = 35.0f, float slowRelMs = 120.0f) {
+        const float sr = static_cast<float>(std::max(8000, sampleRate));
+        fastAtk_ = std::exp(-1.0f / std::max(1.0f, fastAtkMs * 0.001f * sr));
+        fastRel_ = std::exp(-1.0f / std::max(1.0f, fastRelMs * 0.001f * sr));
+        slowAtk_ = std::exp(-1.0f / std::max(1.0f, slowAtkMs * 0.001f * sr));
+        slowRel_ = std::exp(-1.0f / std::max(1.0f, slowRelMs * 0.001f * sr));
+        gainAtk_ = std::exp(-1.0f / std::max(1.0f, 0.5f * 0.001f * sr));
+        gainRel_ = std::exp(-1.0f / std::max(1.0f, 35.0f * 0.001f * sr));
+        reset();
+    }
+
+    void reset() {
+        fastEnv_ = 0.0f;
+        slowEnv_ = 0.0f;
+        gain_ = 1.0f;
+    }
+
+    inline float computeGain(float l, float r, float amount) {
+        const float det = std::max(std::abs(l), std::abs(r));
+        fastEnv_ = (det > fastEnv_) ? (det + fastAtk_ * (fastEnv_ - det))
+                                    : (det + fastRel_ * (fastEnv_ - det));
+        slowEnv_ = (det > slowEnv_) ? (det + slowAtk_ * (slowEnv_ - det))
+                                    : (det + slowRel_ * (slowEnv_ - det));
+
+        float targetGain = 1.0f;
+        const float ratio = (fastEnv_ + 1.5e-4f) / (slowEnv_ + 1.5e-4f);
+        if (ratio > 1.02f) {
+            const float clampedRatio = std::min(ratio, 8.0f); // up to ~18 dB crest
+            const float slope = (amount < 0.0f) ? (amount * 1.45f) : (amount * 1.10f);
+            targetGain = std::clamp(std::pow(clampedRatio, slope), 0.06f, 4.5f);
+        }
+
+        const float gc = (targetGain < gain_) ? gainAtk_ : gainRel_;
+        gain_ = targetGain + gc * (gain_ - targetGain);
+        return gain_;
+    }
+
+private:
+    float fastAtk_ = 0.9f, fastRel_ = 0.99f;
+    float slowAtk_ = 0.99f, slowRel_ = 0.999f;
+    float gainAtk_ = 0.9f, gainRel_ = 0.99f;
+    float fastEnv_ = 0.0f, slowEnv_ = 0.0f, gain_ = 1.0f;
+};
+
+class TransientShaperWide {
+public:
+    void prepare(int sampleRate) {
+        det_.prepare(sampleRate, 1.0f, 20.0f, 35.0f, 120.0f);
+    }
+
+    void reset() { det_.reset(); }
+
+    void processBlock(float* l, float* r, int32_t numFrames, float amount) {
+        for (int32_t i = 0; i < numFrames; ++i) {
+            const float g = det_.computeGain(l[i], r[i], amount);
+            l[i] *= g;
+            r[i] *= g;
+        }
+    }
+
+private:
+    TransientEnvelopeDetector det_;
+};
+
+class TransientShaper3Band {
+public:
+    void prepare(int sampleRate) {
+        crossover_.prepare(sampleRate, 250.0, 2800.0);
+        detLow_.prepare(sampleRate, 1.5f, 28.0f, 48.0f, 150.0f);
+        detMid_.prepare(sampleRate, 1.0f, 20.0f, 32.0f, 110.0f);
+        detHigh_.prepare(sampleRate, 0.5f, 14.0f, 18.0f, 80.0f);
+    }
+
+    void reset() {
+        crossover_.reset();
+        detLow_.reset();
+        detMid_.reset();
+        detHigh_.reset();
+    }
+
+    void processBlock(float* l, float* r, int32_t numFrames, float amount) {
+        for (int32_t i = 0; i < numFrames; ++i) {
+            float lL, lR, mL, mR, hL, hR;
+            crossover_.processStereo(l[i], r[i], lL, lR, mL, mR, hL, hR);
+            const float gL = detLow_.computeGain(lL, lR, amount);
+            const float gM = detMid_.computeGain(mL, mR, amount);
+            const float gH = detHigh_.computeGain(hL, hR, amount);
+            l[i] = lL * gL + mL * gM + hL * gH;
+            r[i] = lR * gL + mR * gM + hR * gH;
+        }
+    }
+
+private:
+    Lr4Crossover3Band crossover_;
+    TransientEnvelopeDetector detLow_, detMid_, detHigh_;
+};
+
+// Lightweight stereo-linked STFT median-filter HPSS (Fitzgerald-style soft Wiener masking)
+// Scales FFT size with sample rate so time/frequency resolution stays consistent up to 192 kHz.
+class HpssSeparator {
+public:
+    static constexpr int kTimeMed = 9;
+    static constexpr int kTimeHalf = kTimeMed / 2;
+    static constexpr int kFreqHalf = 4; // 9-bin frequency median
+
+    void prepare(int sampleRate) {
+        const int sr = std::max(8000, sampleRate);
+        if (sr <= 64000) {
+            fftSize_ = 1024;
+        } else if (sr <= 128000) {
+            fftSize_ = 2048;
+        } else {
+            fftSize_ = 4096;
+        }
+        hop_ = fftSize_ / 4; // 75% overlap
+        half_ = fftSize_ / 2;
+        bins_ = half_ + 1;
+        colaScale_ = 2.0f / 3.0f; // exact inverse of sum(Hann^2) at 75% overlap
+
+        // Periodic Hann window
+        window_.resize(static_cast<size_t>(fftSize_));
+        constexpr double kTwoPi = 6.28318530717958647692;
+        for (int i = 0; i < fftSize_; ++i) {
+            window_[static_cast<size_t>(i)] = static_cast<float>(
+                0.5 * (1.0 - std::cos(kTwoPi * static_cast<double>(i) / static_cast<double>(fftSize_)))
+            );
+        }
+
+        // Radix-2 FFT tables
+        int bits = 0;
+        for (int t = fftSize_; t > 1; t >>= 1) ++bits;
+        bitRev_.assign(static_cast<size_t>(fftSize_), 0);
+        for (int i = 0; i < fftSize_; ++i) {
+            int r = 0;
+            for (int b = 0; b < bits; ++b) {
+                r = (r << 1) | ((i >> b) & 1);
+            }
+            bitRev_[static_cast<size_t>(i)] = r;
+        }
+        twRe_.resize(static_cast<size_t>(half_));
+        twIm_.resize(static_cast<size_t>(half_));
+        for (int i = 0; i < half_; ++i) {
+            double ang = -kTwoPi * static_cast<double>(i) / static_cast<double>(fftSize_);
+            twRe_[static_cast<size_t>(i)] = static_cast<float>(std::cos(ang));
+            twIm_[static_cast<size_t>(i)] = static_cast<float>(std::sin(ang));
+        }
+
+        for (int c = 0; c < 2; ++c) {
+            inFifo_[c].assign(static_cast<size_t>(fftSize_), 0.0f);
+            outAccum_[c].assign(static_cast<size_t>(fftSize_), 0.0f);
+            outQueue_[c].assign(static_cast<size_t>(hop_), 0.0f);
+            stftRe_[c].assign(static_cast<size_t>(kTimeMed * bins_), 0.0f);
+            stftIm_[c].assign(static_cast<size_t>(kTimeMed * bins_), 0.0f);
+        }
+        magRing_.assign(static_cast<size_t>(kTimeMed * bins_), 0.0f);
+        fftRe_.assign(static_cast<size_t>(fftSize_), 0.0f);
+        fftIm_.assign(static_cast<size_t>(fftSize_), 0.0f);
+        mask_.assign(static_cast<size_t>(bins_), 1.0f);
+        prepared_ = true;
+        reset();
+    }
+
+    void reset() {
+        if (!prepared_) return;
+        for (int c = 0; c < 2; ++c) {
+            std::fill(inFifo_[c].begin(), inFifo_[c].end(), 0.0f);
+            std::fill(outAccum_[c].begin(), outAccum_[c].end(), 0.0f);
+            std::fill(outQueue_[c].begin(), outQueue_[c].end(), 0.0f);
+            std::fill(stftRe_[c].begin(), stftRe_[c].end(), 0.0f);
+            std::fill(stftIm_[c].begin(), stftIm_[c].end(), 0.0f);
+        }
+        std::fill(magRing_.begin(), magRing_.end(), 0.0f);
+        fifoPos_ = fftSize_ - hop_;
+        outPos_ = 0;
+        writeIdx_ = 0;
+    }
+
+    int totalLatency() const {
+        return prepared_ ? (fftSize_ + kTimeHalf * hop_) : 0;
+    }
+
+    void processBlock(float* l, float* r, int32_t numFrames, float amount) {
+        if (!prepared_ || numFrames <= 0) return;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            inFifo_[0][static_cast<size_t>(fifoPos_)] = l[i];
+            inFifo_[1][static_cast<size_t>(fifoPos_)] = r[i];
+            l[i] = outQueue_[0][static_cast<size_t>(outPos_)];
+            r[i] = outQueue_[1][static_cast<size_t>(outPos_)];
+            ++fifoPos_;
+            ++outPos_;
+            if (fifoPos_ >= fftSize_) {
+                processHop(amount);
+                for (int c = 0; c < 2; ++c) {
+                    std::memmove(
+                        inFifo_[c].data(),
+                        inFifo_[c].data() + hop_,
+                        static_cast<size_t>(fftSize_ - hop_) * sizeof(float)
+                    );
+                    std::memcpy(
+                        outQueue_[c].data(),
+                        outAccum_[c].data(),
+                        static_cast<size_t>(hop_) * sizeof(float)
+                    );
+                    std::memmove(
+                        outAccum_[c].data(),
+                        outAccum_[c].data() + hop_,
+                        static_cast<size_t>(fftSize_ - hop_) * sizeof(float)
+                    );
+                    std::memset(
+                        outAccum_[c].data() + (fftSize_ - hop_),
+                        0,
+                        static_cast<size_t>(hop_) * sizeof(float)
+                    );
+                }
+                fifoPos_ = fftSize_ - hop_;
+                outPos_ = 0;
+            }
+        }
+    }
+
+    // Paeth 1990 19-comparator median-of-9 network (branchless-friendly, zero alloc)
+    static inline float fastMedian9(float* p) {
+        auto sortPair = [](float& a, float& b) {
+            if (a > b) std::swap(a, b);
+        };
+        sortPair(p[1], p[2]); sortPair(p[4], p[5]); sortPair(p[7], p[8]);
+        sortPair(p[0], p[1]); sortPair(p[3], p[4]); sortPair(p[6], p[7]);
+        sortPair(p[1], p[2]); sortPair(p[4], p[5]); sortPair(p[7], p[8]);
+        sortPair(p[0], p[3]); sortPair(p[5], p[8]); sortPair(p[4], p[7]);
+        sortPair(p[3], p[6]); sortPair(p[1], p[4]); sortPair(p[2], p[5]);
+        sortPair(p[4], p[7]); sortPair(p[4], p[2]); sortPair(p[6], p[4]);
+        sortPair(p[4], p[2]);
+        return p[4];
+    }
+
+private:
+    void fft(float* re, float* im, bool inverse) const {
+        for (int i = 0; i < fftSize_; ++i) {
+            int j = bitRev_[static_cast<size_t>(i)];
+            if (j > i) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        const float sign = inverse ? -1.0f : 1.0f;
+        for (int len = 2; len <= fftSize_; len <<= 1) {
+            int halfLen = len >> 1;
+            int step = fftSize_ / len;
+            for (int i = 0; i < fftSize_; i += len) {
+                int twIdx = 0;
+                for (int j = 0; j < halfLen; ++j) {
+                    float wr = twRe_[static_cast<size_t>(twIdx)];
+                    float wi = twIm_[static_cast<size_t>(twIdx)] * sign;
+                    twIdx += step;
+                    int u = i + j;
+                    int v = u + halfLen;
+                    float tr = re[v] * wr - im[v] * wi;
+                    float ti = re[v] * wi + im[v] * wr;
+                    re[v] = re[u] - tr;
+                    im[v] = im[u] - ti;
+                    re[u] += tr;
+                    im[u] += ti;
+                }
+            }
+        }
+        if (inverse) {
+            const float invN = 1.0f / static_cast<float>(fftSize_);
+            for (int i = 0; i < fftSize_; ++i) {
+                re[i] *= invN;
+                im[i] *= invN;
+            }
+        }
+    }
+
+    void processHop(float amount) {
+        const size_t wOff = static_cast<size_t>(writeIdx_ * bins_);
+        for (int c = 0; c < 2; ++c) {
+            for (int i = 0; i < fftSize_; ++i) {
+                fftRe_[static_cast<size_t>(i)] = inFifo_[c][static_cast<size_t>(i)] * window_[static_cast<size_t>(i)];
+                fftIm_[static_cast<size_t>(i)] = 0.0f;
+            }
+            fft(fftRe_.data(), fftIm_.data(), false);
+            std::memcpy(stftRe_[c].data() + wOff, fftRe_.data(), static_cast<size_t>(bins_) * sizeof(float));
+            std::memcpy(stftIm_[c].data() + wOff, fftIm_.data(), static_cast<size_t>(bins_) * sizeof(float));
+        }
+
+        // Joint stereo magnitude keeps stereo field locked
+        for (int k = 0; k < bins_; ++k) {
+            float rl = stftRe_[0][wOff + static_cast<size_t>(k)];
+            float il = stftIm_[0][wOff + static_cast<size_t>(k)];
+            float rr = stftRe_[1][wOff + static_cast<size_t>(k)];
+            float ir = stftIm_[1][wOff + static_cast<size_t>(k)];
+            magRing_[wOff + static_cast<size_t>(k)] = std::sqrt(rl * rl + il * il + rr * rr + ir * ir);
+        }
+
+        const int midIdx = (writeIdx_ + kTimeMed - kTimeHalf) % kTimeMed;
+        const size_t mOff = static_cast<size_t>(midIdx * bins_);
+        writeIdx_ = (writeIdx_ + 1) % kTimeMed;
+
+        const float amt = std::clamp(amount, -1.0f, 1.0f);
+        if (std::abs(amt) < 1e-4f) {
+            std::fill(mask_.begin(), mask_.end(), 1.0f);
+        } else {
+            const float percGain = (amt < 0.0f)
+                ? std::pow(std::max(0.0f, 1.0f + amt), 1.35f)
+                : (1.0f + amt * 2.5f);
+            float tBuf[kTimeMed];
+            float fBuf[kTimeMed];
+            const float* midMag = magRing_.data() + mOff;
+
+            for (int k = 0; k < bins_; ++k) {
+                for (int t = 0; t < kTimeMed; ++t) {
+                    tBuf[t] = magRing_[static_cast<size_t>(t * bins_ + k)];
+                }
+                for (int f = -kFreqHalf; f <= kFreqHalf; ++f) {
+                    int idx = std::clamp(k + f, 0, bins_ - 1);
+                    fBuf[f + kFreqHalf] = midMag[idx];
+                }
+                const float h = fastMedian9(tBuf);
+                const float p = fastMedian9(fBuf);
+                const float h2 = h * h;
+                const float p2 = p * p;
+                const float denom = h2 + p2 + 1e-12f;
+                const float maskP = p2 / denom;
+                mask_[static_cast<size_t>(k)] = (1.0f - maskP) + percGain * maskP;
+            }
+        }
+
+        for (int c = 0; c < 2; ++c) {
+            const float* srcRe = stftRe_[c].data() + mOff;
+            const float* srcIm = stftIm_[c].data() + mOff;
+            fftRe_[0] = srcRe[0] * mask_[0];
+            fftIm_[0] = 0.0f;
+            for (int k = 1; k < half_; ++k) {
+                float m = mask_[static_cast<size_t>(k)];
+                float re = srcRe[k] * m;
+                float im = srcIm[k] * m;
+                fftRe_[static_cast<size_t>(k)] = re;
+                fftIm_[static_cast<size_t>(k)] = im;
+                fftRe_[static_cast<size_t>(fftSize_ - k)] = re;
+                fftIm_[static_cast<size_t>(fftSize_ - k)] = -im;
+            }
+            fftRe_[static_cast<size_t>(half_)] = srcRe[half_] * mask_[static_cast<size_t>(half_)];
+            fftIm_[static_cast<size_t>(half_)] = 0.0f;
+
+            fft(fftRe_.data(), fftIm_.data(), true);
+            float* acc = outAccum_[c].data();
+            for (int i = 0; i < fftSize_; ++i) {
+                acc[i] += fftRe_[static_cast<size_t>(i)] * window_[static_cast<size_t>(i)] * colaScale_;
+            }
+        }
+    }
+
+    bool prepared_ = false;
+    int fftSize_ = 1024;
+    int hop_ = 256;
+    int half_ = 512;
+    int bins_ = 513;
+    float colaScale_ = 2.0f / 3.0f;
+
+    std::vector<float> window_, twRe_, twIm_, fftRe_, fftIm_, mask_, magRing_;
+    std::vector<int> bitRev_;
+    std::vector<float> inFifo_[2], outAccum_[2], outQueue_[2];
+    std::vector<float> stftRe_[2], stftIm_[2];
+    int fifoPos_ = 0;
+    int outPos_ = 0;
+    int writeIdx_ = 0;
+};
+
+class TransientProcessor {
+public:
+    void prepare(int sampleRate) {
+        wide_.prepare(sampleRate);
+        band3_.prepare(sampleRate);
+        hpss_.prepare(sampleRate);
+    }
+
+    void reset() {
+        wide_.reset();
+        band3_.reset();
+        hpss_.reset();
+    }
+
+    int latencyForMode(int mode) const {
+        return (mode == static_cast<int>(TransientMode::HPSS)) ? hpss_.totalLatency() : 0;
+    }
+
+    void processBlock(float* l, float* r, int32_t numFrames, int mode, float amount) {
+        if (numFrames <= 0) return;
+        switch (static_cast<TransientMode>(mode)) {
+            case TransientMode::WIDEBAND:
+                wide_.processBlock(l, r, numFrames, amount);
+                break;
+            case TransientMode::MULTIBAND:
+                band3_.processBlock(l, r, numFrames, amount);
+                break;
+            case TransientMode::HPSS:
+                hpss_.processBlock(l, r, numFrames, amount);
+                break;
+            case TransientMode::OFF:
+            default:
+                break;
+        }
+    }
+
+private:
+    TransientShaperWide wide_;
+    TransientShaper3Band band3_;
+    HpssSeparator hpss_;
+};

@@ -17,6 +17,13 @@ enum class PitchModMode(val id: Int, val label: String) {
     CURVE(3, "Кривая")
 }
 
+enum class TransientMode(val id: Int, val label: String, val desc: String) {
+    OFF(0, "Выкл", "Выраженность ударов и атак не изменяется."),
+    WIDEBAND(1, "Обычный", "Быстрый регулятор атак по всему спектру, без задержки."),
+    MULTIBAND(2, "3 полосы", "Раздельно для низа, середины и верха — бас не мешает смягчать хэты."),
+    HPSS(3, "HPSS", "Спектральное разделение ударных и тянущихся нот (глубже гасит биты, задержка ~43 мс).")
+}
+
 enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
     LOW_SHELF(0, "Полка ↓", "Low shelf"),
     BELL(1, "Колокол", "Bell"),
@@ -117,7 +124,10 @@ data class TrackInfo(
             else -> ""
         }
         val ch = if (channels == 1) "Mono" else "Stereo"
-        return listOf(codec, depth, srKhz, ch).filter { it.isNotEmpty() }.joinToString(" • ")
+        val previewTag = if (sampleRate > 48000) {
+            if (sampleRate % 44100 == 0) "превью 44.1 kHz" else "превью 48 kHz"
+        } else ""
+        return listOf(codec, depth, srKhz, ch, previewTag).filter { it.isNotEmpty() }.joinToString(" • ")
     }
 }
 
@@ -149,7 +159,10 @@ data class DspState(
     val bandLowSt: Float = 0f,
     val bandMidSt: Float = 0f,
     val bandHighSt: Float = 0f,
-    val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes()
+    val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes(),
+    // Transient / beat shaping
+    val transientMode: TransientMode = TransientMode.OFF,
+    val transientAmount: Float = 0f // -1f..+1f
 )
 
 data class UserPreset(
