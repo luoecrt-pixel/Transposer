@@ -3,6 +3,7 @@ package com.pitchmaster.pro
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -34,6 +35,9 @@ data class UiState(
     val loopStartFrac: Float = 0.0f,
     val loopEndFrac: Float = 1.0f,
     val dsp: DspState = DspState(),
+    val activeSlot: Int = 0, // 0 = A, 1 = B
+    val hasSlotB: Boolean = false,
+    val canUndo: Boolean = false,
     val userPresets: List<UserPreset> = emptyList(),
     val isLiveRecording: Boolean = false,
     val liveRecordSeconds: Double = 0.0,
@@ -51,6 +55,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     @Volatile private var recordStopping = false
+    private val undoStack = ArrayDeque<DspState>()
+    private var lastUndoPushMs = 0L
+    private val slots = arrayOf<DspState?>(null, null)
     private fun liveTempFile(): File = File(getApplication<Application>().cacheDir, "live_rec.wav")
 
     init {
@@ -257,7 +264,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleLink(linked: Boolean) {
-        updateDsp { d ->
+        updateDsp(forceUndo = true) { d ->
             if (linked) {
                 val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
                 d.copy(linkPitchTempo = true, tempoPercent = tempo)
@@ -271,7 +278,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectEngine(eng: AudioEngineType) {
-        updateDsp { d ->
+        updateDsp(forceUndo = true) { d ->
             when {
                 eng == AudioEngineType.TAPE_SINC -> {
                     val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
@@ -285,33 +292,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun updateDsp(transform: (DspState) -> DspState) {
-        val next = transform(_ui.value.dsp)
-        _ui.update { it.copy(dsp = next) }
+    private fun recordUndo(prev: DspState, force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (force || now - lastUndoPushMs > 650L) {
+            if (undoStack.lastOrNull() != prev) {
+                if (undoStack.size >= 25) undoStack.removeFirst()
+                undoStack.addLast(prev)
+            }
+        }
+        lastUndoPushMs = if (force) 0L else now
+    }
+
+    fun updateDsp(forceUndo: Boolean = false, transform: (DspState) -> DspState) {
+        val cur = _ui.value.dsp
+        val next = transform(cur)
+        if (next == cur) return
+        // Do not pollute undo history when only toggling bypass (Оригинал)
+        if (cur.copy(bypass = next.bypass) != next) {
+            recordUndo(cur, force = forceUndo)
+        }
+        _ui.update { it.copy(dsp = next, canUndo = undoStack.isNotEmpty()) }
         pushDsp(next)
     }
 
-    fun applyPreset(name: String) {
-        val next = when (name) {
-            "reset" -> DspState()
-            "detune_hz" -> DspState(
-                engine = AudioEngineType.RUBBERBAND_R3,
-                freqShiftHz = 1.8f
+    fun undo() {
+        if (undoStack.isEmpty()) return
+        val prev = undoStack.removeLast()
+        val restored = prev.copy(bypass = _ui.value.dsp.bypass)
+        lastUndoPushMs = 0L
+        _ui.update { it.copy(dsp = restored, canUndo = undoStack.isNotEmpty()) }
+        pushDsp(restored)
+    }
+
+    fun resetAllDsp() {
+        val cur = _ui.value.dsp
+        val fresh = DspState(bypass = false)
+        if (cur == fresh) return
+        recordUndo(cur, force = true)
+        _ui.update { it.copy(dsp = fresh, canUndo = undoStack.isNotEmpty()) }
+        pushDsp(fresh)
+    }
+
+    fun selectSlot(targetSlot: Int) {
+        val target = targetSlot.coerceIn(0, 1)
+        val state = _ui.value
+        if (target == state.activeSlot) return
+        val cur = state.dsp
+        slots[state.activeSlot] = cur
+        val firstInitB = (target == 1 && slots[1] == null)
+        val loaded = (slots[target] ?: cur).copy(bypass = cur.bypass)
+        slots[target] = loaded
+        recordUndo(cur, force = true)
+        _ui.update {
+            it.copy(
+                dsp = loaded,
+                activeSlot = target,
+                hasSlotB = it.hasSlotB || target == 1,
+                canUndo = undoStack.isNotEmpty(),
+                statusMessage = if (firstInitB) "Слот B скопирован из A — меняйте и сравнивайте" else it.statusMessage
             )
-            "slowed" -> DspState(
-                engine = AudioEngineType.TAPE_SINC,
-                pitchSemitones = -3.0f,
-                tempoPercent = (2.0.pow(-3.0 / 12.0) * 100.0).toFloat(),
-                linkPitchTempo = true,
-                reverbMix = 0.35f,
-                reverbRoom = 0.78f,
-                reverbDamp = 0.40f
-            )
-            "432hz" -> DspState(pitchSemitones = -0.3177f)
-            else -> _ui.value.dsp
         }
-        _ui.update { it.copy(dsp = next) }
-        pushDsp(next)
+        pushDsp(loaded)
     }
 
     fun updateCurveNode(index: Int, transform: (PitchCurveNode) -> PitchCurveNode) {
@@ -329,11 +370,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun resetPitchCurve() {
-        updateDsp { it.copy(curveNodes = defaultPitchCurveNodes()) }
+        updateDsp(forceUndo = true) { it.copy(curveNodes = defaultPitchCurveNodes()) }
     }
 
     fun applyUserPreset(preset: UserPreset) {
-        _ui.update { it.copy(dsp = preset.state) }
+        val cur = _ui.value.dsp
+        if (cur != preset.state) {
+            recordUndo(cur, force = true)
+        }
+        _ui.update { it.copy(dsp = preset.state, canUndo = undoStack.isNotEmpty()) }
         pushDsp(preset.state)
     }
 
