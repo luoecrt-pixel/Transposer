@@ -30,7 +30,6 @@ data class UiState(
     val waveform: List<Float> = emptyList(),
     val isLoading: Boolean = false,
     val isPlaying: Boolean = false,
-    val isFrozen: Boolean = false,
     val spectrum: List<Float> = emptyList(),
     val positionFrame: Long = 0L,
     val loopEnabled: Boolean = false,
@@ -126,9 +125,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(statusMessage = msg) }
             return
         }
-        NativeAudioBridge.nativeSetFreeze(false)
         NativeAudioBridge.nativeSetPlaying(false)
-        _ui.update { it.copy(isLoading = true, statusMessage = null, isPlaying = false, isFrozen = false, isLiveRecording = false, spectrum = emptyList()) }
+        _ui.update { it.copy(isLoading = true, statusMessage = null, isPlaying = false, isLiveRecording = false, spectrum = emptyList()) }
         viewModelScope.launch(Dispatchers.IO) {
             var rawFile: File? = null
             var decodedWav: File? = null
@@ -213,17 +211,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val next = !_ui.value.isPlaying
         NativeAudioBridge.nativeSetPlaying(next)
         _ui.update { it.copy(isPlaying = next) }
-    }
-
-    fun toggleFreeze() {
-        val state = _ui.value
-        if (!state.track.isLoaded || state.isExporting || state.isLoading) return
-        val next = !state.isFrozen
-        NativeAudioBridge.nativeSetFreeze(next)
-        if (next && !state.isPlaying) {
-            NativeAudioBridge.nativeSetPlaying(true)
-        }
-        _ui.update { it.copy(isFrozen = next, isPlaying = if (next) true else it.isPlaying) }
     }
 
     fun seekFraction(frac: Float) {
@@ -347,13 +334,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun resetAllDsp() {
         val cur = _ui.value.dsp
         val fresh = DspState(bypass = false)
-        val wasFrozen = _ui.value.isFrozen
-        if (wasFrozen) {
-            NativeAudioBridge.nativeSetFreeze(false)
-        }
-        if (cur == fresh && !wasFrozen) return
-        if (cur != fresh) recordUndo(cur, force = true)
-        _ui.update { it.copy(dsp = fresh, isFrozen = false, canUndo = undoStack.isNotEmpty()) }
+        if (cur == fresh) return
+        recordUndo(cur, force = true)
+        _ui.update { it.copy(dsp = fresh, canUndo = undoStack.isNotEmpty()) }
         pushDsp(fresh)
     }
 
@@ -522,8 +505,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val track = _ui.value.track
         if (!track.isLoaded || _ui.value.isExporting || _ui.value.isLiveRecording || recordStopping) return
 
-        NativeAudioBridge.nativeSetFreeze(false)
-        _ui.update { it.copy(isExporting = true, isFrozen = false, exportProgress = 0f, statusMessage = null) }
+        _ui.update { it.copy(isExporting = true, exportProgress = 0f, statusMessage = null) }
 
         val poller = viewModelScope.launch {
             while (isActive) {
@@ -611,11 +593,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             bandLowSt = d.bandLowSt,
             bandMidSt = d.bandMidSt,
             bandHighSt = d.bandHighSt,
-            transientMode = d.transientMode.id,
-            transientAmount = d.transientAmount,
-            curveMix = d.curveMix,
-            disperseAmount = d.disperseAmount,
-            disperseFreqHz = d.disperseFreqHz
+            hpssAmount = d.hpssAmount,
+            curveDepth = d.curveDepth
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -658,11 +637,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("bandLowSt", s.bandLowSt.toDouble())
                 put("bandMidSt", s.bandMidSt.toDouble())
                 put("bandHighSt", s.bandHighSt.toDouble())
-                put("transientMode", s.transientMode.id)
-                put("transientAmount", s.transientAmount.toDouble())
-                put("curveMix", s.curveMix.toDouble())
-                put("disperseAmount", s.disperseAmount.toDouble())
-                put("disperseFreqHz", s.disperseFreqHz.toDouble())
+                put("hpssAmount", s.hpssAmount.toDouble())
+                put("curveDepth", s.curveDepth.toDouble())
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -734,13 +710,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                 bandMidSt = o.optDouble("bandMidSt", 0.0).toFloat().coerceIn(-12f, 12f),
                                 bandHighSt = o.optDouble("bandHighSt", 0.0).toFloat().coerceIn(-12f, 12f),
                                 curveNodes = parseCurveNodes(o.optJSONArray("curveNodes")),
-                                transientMode = TransientMode.entries.firstOrNull {
-                                    it.id == o.optInt("transientMode", 0)
-                                } ?: TransientMode.OFF,
-                                transientAmount = o.optDouble("transientAmount", 0.0).toFloat().coerceIn(-1f, 1f),
-                                curveMix = o.optDouble("curveMix", 1.0).toFloat().coerceIn(0f, 1f),
-                                disperseAmount = o.optDouble("disperseAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                disperseFreqHz = o.optDouble("disperseFreqHz", 400.0).toFloat().coerceIn(60f, 4000f)
+                                curveDepth = o.optDouble("curveDepth", 1.0).toFloat().coerceIn(0f, 1f),
+                                hpssAmount = when {
+                                    o.has("hpssAmount") -> o.optDouble("hpssAmount", 0.0).toFloat()
+                                    o.optInt("transientMode", 0) == 3 -> o.optDouble("transientAmount", 0.0).toFloat()
+                                    else -> 0f
+                                }.coerceIn(-1f, 1f)
                             )
                         )
                     )

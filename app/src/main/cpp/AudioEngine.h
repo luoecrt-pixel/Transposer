@@ -68,8 +68,6 @@ public:
     void setLoop(bool enabled, int64_t startFrame, int64_t endFrame);
     void updateParams(const DspParams& newParams);
     void updatePitchCurve(const PitchCurveArray& nodes);
-    void setFreeze(bool enabled);
-    bool isFrozen() const { return freezeRequested_.load(); }
     void getSpectrum(float* outBands) const { spectrum_.readBands(outBands); }
 
     // Real-time lossless 32-bit float WAV recording (lock-free from audio thread)
@@ -107,8 +105,7 @@ private:
 
     static bool isMultibandActive(const DspParams& p);
     static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve);
-    static bool isTransientActive(const DspParams& p);
-    static bool isDisperseActive(const DspParams& p);
+    static bool isHpssActive(const DspParams& p);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
@@ -140,14 +137,8 @@ private:
     bool mbWasActive_ = false;
     std::unique_ptr<SpectralPitchWarper> warper_;
     bool warperWasActive_ = false;
-    std::unique_ptr<TransientProcessor> transient_;
-    bool transientWasActive_ = false;
-    int lastTransientMode_ = 0;
-    std::unique_ptr<DispersionFilter> dispersion_;
-    bool dispersionWasActive_ = false;
-    std::unique_ptr<SpectralFreezer> freezer_;
-    bool freezeWasActive_ = false;
-    std::atomic<bool> freezeRequested_{false};
+    std::unique_ptr<HpssSeparator> hpss_;
+    bool hpssWasActive_ = false;
     SpectrumAnalyzer spectrum_;
     bool mainEngineWasNeutral_ = true;
 
@@ -164,10 +155,8 @@ private:
     float smoothedGainDb_ = 0.0f;
     float smoothedFreqShift_ = 0.0f;
     float smoothedDriftDepth_ = 0.0f;
-    float smoothedTransient_ = 0.0f;
-    float smoothedCurveMix_ = 1.0f;
-    float smoothedDisperseAmt_ = 0.0f;
-    float smoothedDisperseFreq_ = 400.0f;
+    float smoothedHpss_ = 0.0f;
+    float smoothedCurveDepth_ = 1.0f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;

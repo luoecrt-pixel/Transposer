@@ -64,9 +64,7 @@ private val Accent = Color(0xFF38BDF8)       // Pitch / Tempo / primary
 private val AccentEngine = Color(0xFF818CF8) // Indigo: DSP engine & formants
 private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
 private val AccentBeat = Color(0xFFFB923C)   // Orange: Transients / beats
-private val AccentDisperse = Color(0xFFFACC15) // Gold: Phase dispersion
-private val AccentFreeze = Color(0xFF67E8F9)   // Ice: Spectral freeze
-private val AccentFreq = Color(0xFF2DD4BF)     // Teal: Frequency shift (Hz)
+private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
 private val AccentGreen = Color(0xFF34D399)  // Emerald: Output & export
 private val AccentWarn = Color(0xFFFBBF24)   // Amber: Warnings & bypass
@@ -271,25 +269,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                         ) { vm.updateDsp { it.copy(bypass = !it.bypass) } }
                     }
 
-                    if (ui.isFrozen) {
-                        Spacer(Modifier.height(6.dp))
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(AccentFreeze.copy(alpha = 0.14f))
-                                .border(1.dp, AccentFreeze.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Icon(Icons.Rounded.AcUnit, null, tint = AccentFreeze, modifier = Modifier.size(14.dp))
-                                Text("Момент заморожен — крутите тон, сдвиг или волну", fontSize = 11.sp, color = Color.White)
-                            }
-                        }
-                    }
-
                     if (ui.isLiveRecording) {
                         Spacer(Modifier.height(8.dp))
                         Row(
@@ -327,13 +306,6 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     onSelect = { vm.selectSlot(it) }
                 )
                 UtilityChip(
-                    label = "Freeze",
-                    icon = Icons.Rounded.AcUnit,
-                    enabled = ui.track.isLoaded && !ui.isExporting && !ui.isLoading,
-                    active = ui.isFrozen,
-                    accent = AccentFreeze
-                ) { vm.toggleFreeze() }
-                UtilityChip(
                     label = "Назад",
                     icon = Icons.Rounded.Undo,
                     enabled = ui.canUndo,
@@ -349,7 +321,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 UtilityChip(
                     label = "Сброс",
                     icon = Icons.Rounded.RestartAlt,
-                    enabled = isModified || ui.dsp.bypass || ui.isFrozen,
+                    enabled = isModified || ui.dsp.bypass,
                     accent = AccentWarn
                 ) { vm.resetAllDsp() }
             }
@@ -419,7 +391,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     field == "bandLow" -> String.format("%.1f", ui.dsp.bandLowSt)
                     field == "bandMid" -> String.format("%.1f", ui.dsp.bandMidSt)
                     field == "bandHigh" -> String.format("%.1f", ui.dsp.bandHighSt)
-                    field == "transient" -> "${(ui.dsp.transientAmount * 100f).roundToInt()}"
+                    field == "hpss" -> "${(ui.dsp.hpssAmount * 100f).roundToInt()}"
                     field.startsWith("cf_") && node != null -> node.freqHz.roundToInt().toString()
                     field.startsWith("cg_") && node != null -> String.format("%.1f", node.gainSt)
                     field.startsWith("cq_") && node != null -> String.format("%.2f", node.q)
@@ -434,7 +406,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
             field == "bandLow" -> "Низ < 300 Гц (−12..+12 ст)"
             field == "bandMid" -> "Середина 300–3к Гц (−12..+12 ст)"
             field == "bandHigh" -> "Верх > 3 кГц (−12..+12 ст)"
-            field == "transient" -> "Удары / атаки (−100..+100%)"
+            field == "hpss" -> "Удары / атаки HPSS (−100..+100%)"
             field.startsWith("cf_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: частота (20..20000 Гц)"
             field.startsWith("cg_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: сдвиг (−12..+12 ст)"
             field.startsWith("cq_") && nodeIdx != null -> "Точка 0${nodeIdx + 1}: ширина Q (0.15..8.0)"
@@ -442,7 +414,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
         }
         val allowNegative = field == "pitch" || field == "freq" ||
             field == "bandLow" || field == "bandMid" || field == "bandHigh" ||
-            field == "transient" || field.startsWith("cg_")
+            field == "hpss" || field.startsWith("cg_")
         AlertDialog(
             onDismissRequest = { editField = null },
             title = { Text(title) },
@@ -482,7 +454,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                             field == "bandLow" -> vm.updateDsp { it.copy(bandLowSt = v.coerceIn(-12f, 12f)) }
                             field == "bandMid" -> vm.updateDsp { it.copy(bandMidSt = v.coerceIn(-12f, 12f)) }
                             field == "bandHigh" -> vm.updateDsp { it.copy(bandHighSt = v.coerceIn(-12f, 12f)) }
-                            field == "transient" -> vm.updateDsp { it.copy(transientAmount = (v / 100f).coerceIn(-1f, 1f)) }
+                            field == "hpss" -> vm.updateDsp { it.copy(hpssAmount = (v / 100f).coerceIn(-1f, 1f)) }
                             field.startsWith("cf_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(freqHz = v) }
                             field.startsWith("cg_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(gainSt = v) }
                             field.startsWith("cq_") && nodeIdx != null -> vm.updateCurveNode(nodeIdx) { it.copy(q = v) }
@@ -557,8 +529,7 @@ private fun ProScreenContent(
     }
     val engineActive = dsp.preserveFormants && dsp.engine != AudioEngineType.TAPE_SINC
     val modActive = dsp.pitchModMode != PitchModMode.OFF
-    val beatActive = dsp.transientMode != TransientMode.OFF && abs(dsp.transientAmount) > 0.005f
-    val disperseActive = dsp.disperseAmount > 0.005f
+    val beatActive = abs(dsp.hpssAmount) > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
     val outputActive = abs(dsp.gainDb) > 0.05f
@@ -750,7 +721,8 @@ private fun ProScreenContent(
                         bandLowSt = 0f,
                         bandMidSt = 0f,
                         bandHighSt = 0f,
-                        curveNodes = defaultPitchCurveNodes()
+                        curveNodes = defaultPitchCurveNodes(),
+                        curveDepth = 1f
                     )
                 }
             }
@@ -841,15 +813,16 @@ private fun ProScreenContent(
             PitchModMode.CURVE -> {
                 Spacer(Modifier.height(6.dp))
                 LabeledSlider(
-                    label = "Подмешивание (Mix)",
-                    value = dsp.curveMix,
+                    label = "Глубина (масштаб сдвига)",
+                    value = dsp.curveDepth,
                     range = 0f..1f,
-                    valueText = "${(dsp.curveMix * 100f).roundToInt()}%",
+                    valueText = "${(dsp.curveDepth * 100f).roundToInt()}%",
                     accent = AccentMod
-                ) { v -> vm.updateDsp { it.copy(curveMix = v) } }
+                ) { v -> vm.updateDsp { it.copy(curveDepth = v) } }
                 PitchCurveEditor(
                     nodes = dsp.curveNodes,
                     spectrum = spectrum,
+                    curveDepth = dsp.curveDepth,
                     selectedIndex = selectedCurveNode,
                     onSelect = onSelectCurveNode,
                     onNodeChange = { idx, fn -> vm.updateCurveNode(idx, fn) },
@@ -861,103 +834,35 @@ private fun ProScreenContent(
         }
     }
 
-    // 4. Transients / Beats (Orange)
-    val beatPct = (dsp.transientAmount * 100f).roundToInt()
-    val beatStatus = when {
-        dsp.transientMode == TransientMode.OFF -> "Выкл"
-        beatPct == 0 -> "${dsp.transientMode.label} 0%"
-        else -> "${dsp.transientMode.label} ${String.format("%+d%%", beatPct)}"
-    }
+    // 4. Transients / Beats — HPSS only (Orange)
+    val beatPct = (dsp.hpssAmount * 100f).roundToInt()
+    val beatStatus = if (beatPct == 0) "Выкл" else String.format("%+d%%", beatPct)
     ModuleCard(
-        title = "Удары / атаки",
+        title = "Удары / атаки (HPSS)",
         icon = Icons.Rounded.Bolt,
         accent = AccentBeat,
         isActive = beatActive,
         statusText = beatStatus,
         compactMode = compactMode,
-        onReset = if (dsp.transientMode != TransientMode.OFF) {
-            { vm.updateDsp(forceUndo = true) { it.copy(transientMode = TransientMode.OFF, transientAmount = 0f) } }
-        } else null
-    ) {
-        Text(
-            dsp.transientMode.desc,
-            fontSize = 11.sp,
-            color = TextMuted,
-            lineHeight = 15.sp
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            TransientMode.entries.forEach { mode ->
-                ModeChip(
-                    label = mode.label,
-                    selected = dsp.transientMode == mode,
-                    accent = AccentBeat
-                ) { vm.updateDsp(forceUndo = true) { it.copy(transientMode = mode) } }
-            }
-        }
-        if (dsp.transientMode != TransientMode.OFF) {
-            Spacer(Modifier.height(8.dp))
-            EffectSlider(
-                title = "Выраженность",
-                desc = "Влево — мягче и тише удары, вправо — резче и острее.",
-                valueText = if (beatPct == 0) "0%" else String.format("%+d%%", beatPct),
-                onValueClick = { onEditField("transient") },
-                value = dsp.transientAmount,
-                range = -1f..1f,
-                accent = AccentBeat,
-                onChange = { v -> vm.updateDsp { it.copy(transientAmount = v) } },
-                onReset = { vm.updateDsp(forceUndo = true) { it.copy(transientAmount = 0f) } }
-            )
-        }
-    }
-
-    // 5. Phase Dispersion (Gold)
-    val dispPct = (dsp.disperseAmount * 100f).roundToInt()
-    ModuleCard(
-        title = "Дисперсия",
-        icon = Icons.Rounded.GraphicEq,
-        accent = AccentDisperse,
-        isActive = disperseActive,
-        statusText = if (disperseActive) "$dispPct% • ${dsp.disperseFreqHz.roundToInt()} Гц" else "Выкл",
-        compactMode = compactMode,
-        onReset = if (disperseActive) {
-            { vm.updateDsp(forceUndo = true) { it.copy(disperseAmount = 0f, disperseFreqHz = 400f) } }
+        onReset = if (beatActive) {
+            { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } }
         } else null
     ) {
         EffectSlider(
-            title = "Сила дисперсии",
-            desc = "Сдвигает фазы частот без изменения громкости — как звук внутри упругой пластины или пружины. Смягчает острые удары.",
-            valueText = "$dispPct%",
-            value = dsp.disperseAmount,
-            range = 0f..1f,
-            accent = AccentDisperse,
-            onChange = { v -> vm.updateDsp { it.copy(disperseAmount = v) } },
-            onReset = { vm.updateDsp(forceUndo = true) { it.copy(disperseAmount = 0f) } },
+            title = "Выраженность",
+            desc = "Спектральное разделение ударных и нот. Влево — мягче и тише удары, вправо — ярче и острее. На 0% отключено (~75 мс задержки).",
+            valueText = if (beatPct == 0) "0%" else String.format("%+d%%", beatPct),
+            onValueClick = { onEditField("hpss") },
+            value = dsp.hpssAmount,
+            range = -1f..1f,
+            accent = AccentBeat,
+            onChange = { v -> vm.updateDsp { it.copy(hpssAmount = v) } },
+            onReset = { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } },
             showReset = false
         )
-        if (disperseActive) {
-            val fMin = ln(60.0)
-            val fMax = ln(4000.0)
-            val fFrac = ((ln(dsp.disperseFreqHz.toDouble().coerceIn(60.0, 4000.0)) - fMin) / (fMax - fMin)).toFloat()
-            val hzInt = dsp.disperseFreqHz.roundToInt()
-            val hzLabel = if (hzInt >= 1000) String.format("%.1f кГц", hzInt / 1000f) else "$hzInt Гц"
-            LabeledSlider(
-                label = "Центр задержки",
-                value = fFrac,
-                range = 0f..1f,
-                valueText = hzLabel,
-                accent = AccentDisperse
-            ) { u ->
-                val newHz = exp(fMin + u.coerceIn(0f, 1f) * (fMax - fMin)).toFloat()
-                vm.updateDsp { it.copy(disperseFreqHz = newHz) }
-            }
-        }
     }
 
-    // 6. Frequency Shift (Teal)
+    // 5. Frequency Shift (Teal)
     ModuleCard(
         title = "Сдвиг частот (Гц)",
         icon = Icons.Rounded.Waves,
@@ -1097,6 +1002,7 @@ private fun formatCurveFreq(hz: Float): String {
 private fun PitchCurveEditor(
     nodes: List<PitchCurveNode>,
     spectrum: List<Float>,
+    curveDepth: Float = 1f,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onNodeChange: (Int, (PitchCurveNode) -> PitchCurveNode) -> Unit,
@@ -1251,10 +1157,13 @@ private fun PitchCurveEditor(
             drawContext.canvas.nativeCanvas.drawText(lbl, size.width - 3f, y + 3f, yLabelPaint)
         }
 
-        // Sample combined curve + selected individual curve
+        // Sample combined curve (scaled by curveDepth) + optional unscaled guide & selected individual curve
         val samples = 140
+        val depthD = curveDepth.toDouble().coerceIn(0.0, 1.0)
+        val showGuide = depthD < 0.995
         val linePath = Path()
         val fillPath = Path()
+        val guidePath = Path()
         val selNode = nodes.getOrNull(selectedIndex)
         val selPath = Path()
         val hasSelCurve = selNode != null && selNode.enabled && abs(selNode.gainSt) > 0.01f
@@ -1263,24 +1172,33 @@ private fun PitchCurveEditor(
             val frac = i.toFloat() / samples
             val hz = xFracToFreq(frac).toDouble()
             val x = padLeft + frac * plotW
-            val st = evalPitchCurve(hz, nodes).coerceIn(-12.0, 12.0)
+            val rawSt = evalPitchCurve(hz, nodes).coerceIn(-12.0, 12.0)
+            val st = (rawSt * depthD).coerceIn(-12.0, 12.0)
             val y = padTop + stToYFrac(st) * plotH
             if (i == 0) {
                 linePath.moveTo(x, y)
                 fillPath.moveTo(x, zeroY)
                 fillPath.lineTo(x, y)
+                if (showGuide) guidePath.moveTo(x, padTop + stToYFrac(rawSt) * plotH)
             } else {
                 linePath.lineTo(x, y)
                 fillPath.lineTo(x, y)
+                if (showGuide) guidePath.lineTo(x, padTop + stToYFrac(rawSt) * plotH)
             }
             if (hasSelCurve && selNode != null) {
-                val sst = evalSingleCurveNode(hz, selNode).coerceIn(-12.0, 12.0)
+                val sst = (evalSingleCurveNode(hz, selNode) * depthD).coerceIn(-12.0, 12.0)
                 val sy = padTop + stToYFrac(sst) * plotH
                 if (i == 0) selPath.moveTo(x, sy) else selPath.lineTo(x, sy)
             }
         }
         fillPath.lineTo(padLeft + plotW, zeroY)
         fillPath.close()
+
+        if (showGuide) {
+            clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = padTop + plotH) {
+                drawPath(guidePath, Color.White.copy(alpha = 0.20f), style = Stroke(width = 1.2f))
+            }
+        }
 
         // Amber fill/stroke above 0, cyan-blue below 0
         clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = zeroY) {

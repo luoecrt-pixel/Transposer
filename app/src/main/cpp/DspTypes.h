@@ -21,13 +21,6 @@ enum class PitchModMode : int {
     CURVE = 3
 };
 
-enum class TransientMode : int {
-    OFF = 0,
-    WIDEBAND = 1,
-    MULTIBAND = 2,
-    HPSS = 3
-};
-
 enum class DitherMode : int {
     NONE = 0,
     TPDF = 1,
@@ -95,15 +88,10 @@ struct DspParams {
     float bandMidSt = 0.0f;    // -12..+12 semitones (300 Hz .. 3 kHz)
     float bandHighSt = 0.0f;   // -12..+12 semitones (> 3 kHz)
 
-    float curveMix = 1.0f;     // 0..1.0 dry/wet mix for parametric curve
+    float curveDepth = 1.0f;   // 0..1.0 scale factor for parametric curve shifts
 
-    // Transient / beat shaping (0=Off, 1=Wideband, 2=3-band, 3=HPSS)
-    int transientMode = 0;
-    float transientAmount = 0.0f; // -1.0..+1.0 (-100%..+100%)
-
-    // Phase dispersion (cascaded all-pass "solid-body" medium)
-    float disperseAmount = 0.0f;  // 0..1.0
-    float disperseFreqHz = 400.0f; // 80..4000 Hz
+    // HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
+    float hpssAmount = 0.0f;
 };
 
 struct AudioTrackInfo {
