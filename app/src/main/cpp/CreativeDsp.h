@@ -388,10 +388,12 @@ public:
             inFifo_[c].assign(kFftSize, 0.0f);
             outAccum_[c].assign(kFftSize, 0.0f);
             outReady_[c].assign(hop_, 0.0f);
+            dryDelay_[c].assign(kFftSize, 0.0f);
             lastPhase_[c].assign(kHalf + 1, 0.0f);
             sumPhase_[c].assign(kHalf + 1, 0.0f);
             prevSynPeak_[c].assign(kHalf + 1, 0.0f);
         }
+        dryPos_ = 0;
 
         fftRe_.assign(kFftSize, 0.0f);
         fftIm_.assign(kFftSize, 0.0f);
@@ -414,10 +416,12 @@ public:
             std::fill(inFifo_[c].begin(), inFifo_[c].end(), 0.0f);
             std::fill(outAccum_[c].begin(), outAccum_[c].end(), 0.0f);
             std::fill(outReady_[c].begin(), outReady_[c].end(), 0.0f);
+            std::fill(dryDelay_[c].begin(), dryDelay_[c].end(), 0.0f);
             std::fill(lastPhase_[c].begin(), lastPhase_[c].end(), 0.0f);
             std::fill(sumPhase_[c].begin(), sumPhase_[c].end(), 0.0f);
             std::fill(prevSynPeak_[c].begin(), prevSynPeak_[c].end(), 0.0f);
         }
+        dryPos_ = 0;
         currentShift_ = targetShift_;
         rebuildRatios();
         fifoPos_ = kFftSize - hop_;
@@ -442,14 +446,26 @@ public:
         }
     }
 
-    void processBlock(float* l, float* r, int32_t numFrames, bool immediate = false) {
+    void processBlock(float* l, float* r, int32_t numFrames, bool immediate = false, float mix = 1.0f) {
         if (!prepared_ || numFrames <= 0) return;
+        const float wet = std::clamp(mix, 0.0f, 1.0f);
+        const float dry = 1.0f - wet;
 
         for (int32_t i = 0; i < numFrames; ++i) {
-            inFifo_[0][fifoPos_] = l[i];
-            inFifo_[1][fifoPos_] = r[i];
-            l[i] = outReady_[0][outReadPos_];
-            r[i] = outReady_[1][outReadPos_];
+            const float inL = l[i];
+            const float inR = r[i];
+            const float dryL = dryDelay_[0][dryPos_];
+            const float dryR = dryDelay_[1][dryPos_];
+            dryDelay_[0][dryPos_] = inL;
+            dryDelay_[1][dryPos_] = inR;
+            dryPos_ = (dryPos_ + 1) & (kFftSize - 1);
+
+            inFifo_[0][fifoPos_] = inL;
+            inFifo_[1][fifoPos_] = inR;
+            const float wetL = outReady_[0][outReadPos_];
+            const float wetR = outReady_[1][outReadPos_];
+            l[i] = dryL * dry + wetL * wet;
+            r[i] = dryR * dry + wetR * wet;
             ++fifoPos_;
             ++outReadPos_;
 
@@ -660,7 +676,8 @@ private:
     std::vector<float> targetShift_, currentShift_, currentRatio_;
     bool curveTableDirty_ = false;
 
-    std::vector<float> inFifo_[2], outAccum_[2], outReady_[2];
+    std::vector<float> inFifo_[2], outAccum_[2], outReady_[2], dryDelay_[2];
+    int dryPos_ = 0;
     std::vector<float> lastPhase_[2], sumPhase_[2], prevSynPeak_[2];
     std::vector<float> fftRe_, fftIm_, anaMag_, anaFreq_, anaPhase_;
     std::vector<float> synPow_, synPeak_, synFreq_, synSrcPhase_;
@@ -759,20 +776,19 @@ private:
     std::atomic<size_t> tail_{0};
 };
 
-
 // ---------------- Transient / Beat Shaping (Wideband, 3-band, HPSS) ----------------
 
 class TransientEnvelopeDetector {
 public:
-    void prepare(int sampleRate, float fastAtkMs = 1.0f, float fastRelMs = 20.0f,
-                 float slowAtkMs = 35.0f, float slowRelMs = 120.0f) {
+    void prepare(int sampleRate, float fastAtkMs = 0.8f, float fastRelMs = 24.0f,
+                 float slowAtkMs = 55.0f, float slowRelMs = 160.0f) {
         const float sr = static_cast<float>(std::max(8000, sampleRate));
         fastAtk_ = std::exp(-1.0f / std::max(1.0f, fastAtkMs * 0.001f * sr));
         fastRel_ = std::exp(-1.0f / std::max(1.0f, fastRelMs * 0.001f * sr));
         slowAtk_ = std::exp(-1.0f / std::max(1.0f, slowAtkMs * 0.001f * sr));
         slowRel_ = std::exp(-1.0f / std::max(1.0f, slowRelMs * 0.001f * sr));
-        gainAtk_ = std::exp(-1.0f / std::max(1.0f, 0.5f * 0.001f * sr));
-        gainRel_ = std::exp(-1.0f / std::max(1.0f, 35.0f * 0.001f * sr));
+        gainAtk_ = std::exp(-1.0f / std::max(1.0f, 0.35f * 0.001f * sr));
+        gainRel_ = std::exp(-1.0f / std::max(1.0f, 45.0f * 0.001f * sr));
         reset();
     }
 
@@ -790,11 +806,16 @@ public:
                                     : (det + slowRel_ * (slowEnv_ - det));
 
         float targetGain = 1.0f;
-        const float ratio = (fastEnv_ + 1.5e-4f) / (slowEnv_ + 1.5e-4f);
-        if (ratio > 1.02f) {
-            const float clampedRatio = std::min(ratio, 8.0f); // up to ~18 dB crest
-            const float slope = (amount < 0.0f) ? (amount * 1.45f) : (amount * 1.10f);
-            targetGain = std::clamp(std::pow(clampedRatio, slope), 0.06f, 4.5f);
+        const float ratio = (fastEnv_ + 1.2e-4f) / (slowEnv_ + 1.2e-4f);
+        if (ratio > 1.015f) {
+            const float clampedRatio = std::min(ratio, 10.0f);
+            const float slope = (amount < 0.0f) ? (amount * 2.45f) : (amount * 1.90f);
+            targetGain = std::clamp(std::pow(clampedRatio, slope), 0.025f, 6.0f);
+        }
+
+        // Gently dip body level when boosting so the peak limiter doesn't crush the boosted hit
+        if (amount > 0.0f) {
+            targetGain /= (1.0f + 0.85f * amount);
         }
 
         const float gc = (targetGain < gain_) ? gainAtk_ : gainRel_;
@@ -812,7 +833,7 @@ private:
 class TransientShaperWide {
 public:
     void prepare(int sampleRate) {
-        det_.prepare(sampleRate, 1.0f, 20.0f, 35.0f, 120.0f);
+        det_.prepare(sampleRate, 0.8f, 24.0f, 55.0f, 160.0f);
     }
 
     void reset() { det_.reset(); }
@@ -832,10 +853,10 @@ private:
 class TransientShaper3Band {
 public:
     void prepare(int sampleRate) {
-        crossover_.prepare(sampleRate, 250.0, 2800.0);
-        detLow_.prepare(sampleRate, 1.5f, 28.0f, 48.0f, 150.0f);
-        detMid_.prepare(sampleRate, 1.0f, 20.0f, 32.0f, 110.0f);
-        detHigh_.prepare(sampleRate, 0.5f, 14.0f, 18.0f, 80.0f);
+        crossover_.prepare(sampleRate, 240.0, 2600.0);
+        detLow_.prepare(sampleRate, 1.4f, 38.0f, 75.0f, 200.0f);
+        detMid_.prepare(sampleRate, 0.8f, 24.0f, 48.0f, 150.0f);
+        detHigh_.prepare(sampleRate, 0.4f, 16.0f, 26.0f, 100.0f);
     }
 
     void reset() {
@@ -862,13 +883,14 @@ private:
     TransientEnvelopeDetector detLow_, detMid_, detHigh_;
 };
 
-// Lightweight stereo-linked STFT median-filter HPSS (Fitzgerald-style soft Wiener masking)
+// Enhanced stereo-linked STFT median-filter HPSS (21-frame time window ~112 ms, margin Wiener mask)
 // Scales FFT size with sample rate so time/frequency resolution stays consistent up to 192 kHz.
 class HpssSeparator {
 public:
-    static constexpr int kTimeMed = 9;
+    static constexpr int kTimeMed = 21; // ~112 ms at 48 kHz (hop=256)
     static constexpr int kTimeHalf = kTimeMed / 2;
     static constexpr int kFreqHalf = 4; // 9-bin frequency median
+    static constexpr int kFreqMed = kFreqHalf * 2 + 1;
 
     void prepare(int sampleRate) {
         const int sr = std::max(8000, sampleRate);
@@ -883,8 +905,8 @@ public:
         half_ = fftSize_ / 2;
         bins_ = half_ + 1;
         colaScale_ = 2.0f / 3.0f; // exact inverse of sum(Hann^2) at 75% overlap
+        lowBinLimit_ = std::max(4, static_cast<int>(std::lround(360.0 * fftSize_ / static_cast<double>(sr))));
 
-        // Periodic Hann window
         window_.resize(static_cast<size_t>(fftSize_));
         constexpr double kTwoPi = 6.28318530717958647692;
         for (int i = 0; i < fftSize_; ++i) {
@@ -893,7 +915,6 @@ public:
             );
         }
 
-        // Radix-2 FFT tables
         int bits = 0;
         for (int t = fftSize_; t > 1; t >>= 1) ++bits;
         bitRev_.assign(static_cast<size_t>(fftSize_), 0);
@@ -985,19 +1006,10 @@ public:
         }
     }
 
-    // Paeth 1990 19-comparator median-of-9 network (branchless-friendly, zero alloc)
-    static inline float fastMedian9(float* p) {
-        auto sortPair = [](float& a, float& b) {
-            if (a > b) std::swap(a, b);
-        };
-        sortPair(p[1], p[2]); sortPair(p[4], p[5]); sortPair(p[7], p[8]);
-        sortPair(p[0], p[1]); sortPair(p[3], p[4]); sortPair(p[6], p[7]);
-        sortPair(p[1], p[2]); sortPair(p[4], p[5]); sortPair(p[7], p[8]);
-        sortPair(p[0], p[3]); sortPair(p[5], p[8]); sortPair(p[4], p[7]);
-        sortPair(p[3], p[6]); sortPair(p[1], p[4]); sortPair(p[2], p[5]);
-        sortPair(p[4], p[7]); sortPair(p[4], p[2]); sortPair(p[6], p[4]);
-        sortPair(p[4], p[2]);
-        return p[4];
+    static inline float medianN(float* p, int n) {
+        int mid = n >> 1;
+        std::nth_element(p, p + mid, p + n);
+        return p[mid];
     }
 
 private:
@@ -1051,7 +1063,6 @@ private:
             std::memcpy(stftIm_[c].data() + wOff, fftIm_.data(), static_cast<size_t>(bins_) * sizeof(float));
         }
 
-        // Joint stereo magnitude keeps stereo field locked
         for (int k = 0; k < bins_; ++k) {
             float rl = stftRe_[0][wOff + static_cast<size_t>(k)];
             float il = stftIm_[0][wOff + static_cast<size_t>(k)];
@@ -1068,28 +1079,38 @@ private:
         if (std::abs(amt) < 1e-4f) {
             std::fill(mask_.begin(), mask_.end(), 1.0f);
         } else {
+            // Margin-based Wiener masking (p=4) protects synths/vocals from bleeding into percussion.
+            // When boosting, duck harmonic body slightly so the peak limiter preserves drum punch.
             const float percGain = (amt < 0.0f)
-                ? std::pow(std::max(0.0f, 1.0f + amt), 1.35f)
-                : (1.0f + amt * 2.5f);
+                ? std::pow(std::max(0.0f, 1.0f + amt), 1.85f)
+                : (1.0f + amt * 2.6f);
+            const float harmGain = (amt < 0.0f) ? 1.0f : (1.0f - 0.58f * amt);
+            const float autoComp = (amt < 0.0f) ? 1.0f : (1.0f / (1.0f + 0.55f * amt));
+            const float beta = (amt < 0.0f) ? 1.25f : 1.40f;
+            const float beta4 = beta * beta * beta * beta;
+
             float tBuf[kTimeMed];
-            float fBuf[kTimeMed];
+            float fBuf[kFreqMed];
             const float* midMag = magRing_.data() + mOff;
 
             for (int k = 0; k < bins_; ++k) {
                 for (int t = 0; t < kTimeMed; ++t) {
                     tBuf[t] = magRing_[static_cast<size_t>(t * bins_ + k)];
                 }
-                for (int f = -kFreqHalf; f <= kFreqHalf; ++f) {
+                const int fHalf = (k < lowBinLimit_) ? 2 : kFreqHalf;
+                const int fLen = fHalf * 2 + 1;
+                for (int f = -fHalf; f <= fHalf; ++f) {
                     int idx = std::clamp(k + f, 0, bins_ - 1);
-                    fBuf[f + kFreqHalf] = midMag[idx];
+                    fBuf[f + fHalf] = midMag[idx];
                 }
-                const float h = fastMedian9(tBuf);
-                const float p = fastMedian9(fBuf);
+                const float h = medianN(tBuf, kTimeMed);
+                const float p = medianN(fBuf, fLen);
                 const float h2 = h * h;
                 const float p2 = p * p;
-                const float denom = h2 + p2 + 1e-12f;
-                const float maskP = p2 / denom;
-                mask_[static_cast<size_t>(k)] = (1.0f - maskP) + percGain * maskP;
+                const float h4 = h2 * h2;
+                const float p4 = p2 * p2;
+                const float maskP = p4 / (p4 + h4 * beta4 + 1e-18f);
+                mask_[static_cast<size_t>(k)] = ((1.0f - maskP) * harmGain + percGain * maskP) * autoComp;
             }
         }
 
@@ -1123,6 +1144,7 @@ private:
     int hop_ = 256;
     int half_ = 512;
     int bins_ = 513;
+    int lowBinLimit_ = 8;
     float colaScale_ = 2.0f / 3.0f;
 
     std::vector<float> window_, twRe_, twIm_, fftRe_, fftIm_, mask_, magRing_;
@@ -1174,4 +1196,493 @@ private:
     TransientShaperWide wide_;
     TransientShaper3Band band3_;
     HpssSeparator hpss_;
+};
+
+// ---------------- Phase Dispersion (Cascaded 2nd-order All-Pass) ----------------
+// Flat magnitude response; delays frequencies around freqHz (solid-body / spring dispersion).
+class DispersionFilter {
+public:
+    static constexpr int kStages = 12;
+
+    void prepare(int sampleRate) {
+        sampleRate_ = static_cast<double>(std::max(8000, sampleRate));
+        lastFreq_ = -1.0f;
+        lastAmt_ = -1.0f;
+        updateCoeffs(400.0f, 0.5f);
+        reset();
+    }
+
+    void reset() {
+        for (int s = 0; s < kStages; ++s) {
+            st_[s] = {};
+        }
+    }
+
+    void processBlock(float* l, float* r, int32_t numFrames, float amount, float freqHz) {
+        const float amt = std::clamp(amount, 0.0f, 1.0f);
+        if (amt <= 0.001f || numFrames <= 0) return;
+        const float fc = std::clamp(freqHz, 60.0f, static_cast<float>(sampleRate_ * 0.42));
+        if (std::abs(fc - lastFreq_) > 0.25f || std::abs(amt - lastAmt_) > 0.002f) {
+            updateCoeffs(fc, amt);
+        }
+
+        // Smooth fade-in only across 0..8% so 0% is untouched while >=8% is pure flat all-pass
+        const float wet = (amt < 0.08f) ? (amt / 0.08f) : 1.0f;
+        const float dry = 1.0f - wet;
+
+        const double b0 = b0_, b1 = b1_, b2 = b2_, a1 = a1_, a2 = a2_;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            double xl = static_cast<double>(l[i]);
+            double xr = static_cast<double>(r[i]);
+            for (int s = 0; s < kStages; ++s) {
+                State& st = st_[s];
+                double yl = b0 * xl + b1 * st.lx1 + b2 * st.lx2 - a1 * st.ly1 - a2 * st.ly2;
+                st.lx2 = st.lx1; st.lx1 = xl; st.ly2 = st.ly1; st.ly1 = yl;
+                xl = yl;
+
+                double yr = b0 * xr + b1 * st.rx1 + b2 * st.rx2 - a1 * st.ry1 - a2 * st.ry2;
+                st.rx2 = st.rx1; st.rx1 = xr; st.ry2 = st.ry1; st.ry1 = yr;
+                xr = yr;
+            }
+            if (dry > 0.0f) {
+                l[i] = l[i] * dry + static_cast<float>(xl) * wet;
+                r[i] = r[i] * dry + static_cast<float>(xr) * wet;
+            } else {
+                l[i] = static_cast<float>(xl);
+                r[i] = static_cast<float>(xr);
+            }
+        }
+    }
+
+private:
+    struct State {
+        double lx1 = 0.0, lx2 = 0.0, ly1 = 0.0, ly2 = 0.0;
+        double rx1 = 0.0, rx2 = 0.0, ry1 = 0.0, ry2 = 0.0;
+    };
+
+    void updateCoeffs(float freqHz, float amount) {
+        constexpr double kTwoPi = 6.28318530717958647692;
+        const double fc = std::clamp(static_cast<double>(freqHz), 60.0, sampleRate_ * 0.42);
+        const double q = 0.35 + static_cast<double>(amount) * 2.15; // 0.35 .. 2.50
+        const double w0 = kTwoPi * fc / sampleRate_;
+        const double cs = std::cos(w0);
+        const double sn = std::sin(w0);
+        const double alpha = sn / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0_ = (1.0 - alpha) / a0;
+        b1_ = (-2.0 * cs) / a0;
+        b2_ = (1.0 + alpha) / a0;
+        a1_ = b1_;
+        a2_ = b0_;
+        lastFreq_ = freqHz;
+        lastAmt_ = amount;
+    }
+
+    double sampleRate_ = 48000.0;
+    double b0_ = 1.0, b1_ = 0.0, b2_ = 0.0, a1_ = 0.0, a2_ = 0.0;
+    float lastFreq_ = -1.0f, lastAmt_ = -1.0f;
+    State st_[kStages]{};
+};
+
+// ---------------- Spectral Moment Freezer (PaulStretch-style STFT) ----------------
+// Captures a single 4096-sample window and regenerates a seamless, wide stereo cloud.
+class SpectralFreezer {
+public:
+    static constexpr int kFftSize = 4096;
+    static constexpr int kHalf = kFftSize / 2;
+    static constexpr int kHop = 1024; // 75% overlap
+    static constexpr int kBins = kHalf + 1;
+
+    void prepare(int sampleRate) {
+        (void)sampleRate;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        window_.resize(kFftSize);
+        for (int i = 0; i < kFftSize; ++i) {
+            window_[i] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * i / kFftSize)));
+        }
+        bitRev_.assign(kFftSize, 0);
+        for (int i = 0; i < kFftSize; ++i) {
+            int r = 0;
+            for (int b = 0; b < 12; ++b) r = (r << 1) | ((i >> b) & 1);
+            bitRev_[i] = r;
+        }
+        twRe_.resize(kHalf);
+        twIm_.resize(kHalf);
+        for (int i = 0; i < kHalf; ++i) {
+            double ang = -kTwoPi * i / kFftSize;
+            twRe_[i] = static_cast<float>(std::cos(ang));
+            twIm_[i] = static_cast<float>(std::sin(ang));
+        }
+        for (int c = 0; c < 2; ++c) {
+            mag_[c].assign(kBins, 0.0f);
+            outAccum_[c].assign(kFftSize, 0.0f);
+            ready_[c].assign(kHop, 0.0f);
+        }
+        fftRe_.assign(kFftSize, 0.0f);
+        fftIm_.assign(kFftSize, 0.0f);
+        prepared_ = true;
+        reset();
+    }
+
+    void reset() {
+        hasCapture_ = false;
+        readPos_ = kHop;
+        prevSampleL_ = prevSampleR_ = 0.0f;
+        curSampleL_ = curSampleR_ = 0.0f;
+        fracPos_ = 0.0;
+        for (int c = 0; c < 2; ++c) {
+            if (!outAccum_[c].empty()) std::fill(outAccum_[c].begin(), outAccum_[c].end(), 0.0f);
+            if (!ready_[c].empty()) std::fill(ready_[c].begin(), ready_[c].end(), 0.0f);
+        }
+    }
+
+    bool hasCapture() const { return hasCapture_; }
+
+    void captureFromBuffer(const AudioBufferStereo& src, int64_t centerFrame) {
+        if (!prepared_ || src.empty()) return;
+        const int64_t total = src.frames();
+        const int64_t start = centerFrame - kHalf;
+        double sumSq = 0.0;
+        double winSq = 0.0;
+
+        for (int c = 0; c < 2; ++c) {
+            const auto& ch = (c == 0) ? src.left : src.right;
+            for (int i = 0; i < kFftSize; ++i) {
+                int64_t idx = start + i;
+                float s = (idx >= 0 && idx < total) ? ch[static_cast<size_t>(idx)] : 0.0f;
+                float w = window_[i];
+                fftRe_[i] = s * w;
+                fftIm_[i] = 0.0f;
+                sumSq += static_cast<double>(s * s * w * w);
+                if (c == 0) winSq += static_cast<double>(w * w);
+            }
+            fft(fftRe_.data(), fftIm_.data(), false);
+            for (int k = 0; k < kBins; ++k) {
+                mag_[c][k] = std::sqrt(fftRe_[k] * fftRe_[k] + fftIm_[k] * fftIm_[k]);
+            }
+            std::fill(outAccum_[c].begin(), outAccum_[c].end(), 0.0f);
+        }
+
+        // Preserve input loudness when randomizing phases across 75% overlap
+        const float targetRms = static_cast<float>(std::sqrt(sumSq / std::max(1.0, 2.0 * winSq)));
+        synthGain_ = (targetRms > 1e-6f) ? 1.0f : 0.0f;
+        hasCapture_ = true;
+
+        // Pre-fill overlap-add buffer so first block is already steady & click-free
+        for (int p = 0; p < 4; ++p) {
+            synthHop();
+        }
+        // Calibrate gain once using the first ready hop
+        double outSq = 0.0;
+        for (int i = 0; i < kHop; ++i) {
+            outSq += static_cast<double>(ready_[0][i] * ready_[0][i] + ready_[1][i] * ready_[1][i]);
+        }
+        const float outRms = static_cast<float>(std::sqrt(outSq / (2.0 * kHop)));
+        if (outRms > 1e-6f && targetRms > 1e-6f) {
+            synthGain_ = std::clamp(targetRms / outRms, 0.1f, 8.0f);
+            for (int i = 0; i < kHop; ++i) {
+                ready_[0][i] *= synthGain_;
+                ready_[1][i] *= synthGain_;
+            }
+        }
+        readPos_ = 0;
+        prevSampleL_ = curSampleL_ = ready_[0][0];
+        prevSampleR_ = curSampleR_ = ready_[1][0];
+        fracPos_ = 0.0;
+    }
+
+    void generate(float* outL, float* outR, int32_t numFrames) {
+        if (!hasCapture_ || numFrames <= 0) {
+            if (numFrames > 0) {
+                std::memset(outL, 0, static_cast<size_t>(numFrames) * sizeof(float));
+                std::memset(outR, 0, static_cast<size_t>(numFrames) * sizeof(float));
+            }
+            return;
+        }
+        for (int32_t i = 0; i < numFrames; ++i) {
+            if (readPos_ >= kHop) {
+                synthHop();
+                for (int j = 0; j < kHop; ++j) {
+                    ready_[0][j] *= synthGain_;
+                    ready_[1][j] *= synthGain_;
+                }
+                readPos_ = 0;
+            }
+            outL[i] = ready_[0][readPos_];
+            outR[i] = ready_[1][readPos_];
+            ++readPos_;
+        }
+    }
+
+    // Variable-rate readout for Tape (Sinc) mode while frozen
+    void generateResampled(float* outL, float* outR, int32_t numFrames, double r0, double rStep) {
+        if (!hasCapture_ || numFrames <= 0) {
+            if (numFrames > 0) {
+                std::memset(outL, 0, static_cast<size_t>(numFrames) * sizeof(float));
+                std::memset(outR, 0, static_cast<size_t>(numFrames) * sizeof(float));
+            }
+            return;
+        }
+        double rate = r0;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            while (fracPos_ >= 1.0) {
+                prevSampleL_ = curSampleL_;
+                prevSampleR_ = curSampleR_;
+                if (readPos_ >= kHop) {
+                    synthHop();
+                    for (int j = 0; j < kHop; ++j) {
+                        ready_[0][j] *= synthGain_;
+                        ready_[1][j] *= synthGain_;
+                    }
+                    readPos_ = 0;
+                }
+                curSampleL_ = ready_[0][readPos_];
+                curSampleR_ = ready_[1][readPos_];
+                ++readPos_;
+                fracPos_ -= 1.0;
+            }
+            const float f = static_cast<float>(fracPos_);
+            outL[i] = prevSampleL_ + (curSampleL_ - prevSampleL_) * f;
+            outR[i] = prevSampleR_ + (curSampleR_ - prevSampleR_) * f;
+            fracPos_ += std::clamp(rate, 0.1, 4.0);
+            rate += rStep;
+        }
+    }
+
+private:
+    inline float nextRandSigned() {
+        uint32_t x = rng_;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        rng_ = x;
+        return static_cast<float>(static_cast<int32_t>(x)) * (1.0f / 2147483648.0f);
+    }
+
+    void synthHop() {
+        constexpr float kPi = 3.14159265358979323846f;
+        // Generate correlated random phases for lush wide stereo without hollowness
+        for (int c = 0; c < 2; ++c) {
+            if (c == 0) {
+                seedSaved_ = rng_;
+            } else {
+                rng_ = seedSaved_;
+            }
+            fftRe_[0] = 0.0f;
+            fftIm_[0] = 0.0f;
+            for (int k = 1; k < kHalf; ++k) {
+                float ph = nextRandSigned() * kPi;
+                if (c == 1) {
+                    ph += nextRandSigned() * 0.55f;
+                } else {
+                    (void)nextRandSigned();
+                }
+                float m = mag_[c][k];
+                float re = m * std::cos(ph);
+                float im = m * std::sin(ph);
+                fftRe_[k] = re;
+                fftIm_[k] = im;
+                fftRe_[kFftSize - k] = re;
+                fftIm_[kFftSize - k] = -im;
+            }
+            fftRe_[kHalf] = 0.0f;
+            fftIm_[kHalf] = 0.0f;
+            fft(fftRe_.data(), fftIm_.data(), true);
+
+            float* acc = outAccum_[c].data();
+            for (int i = 0; i < kFftSize; ++i) {
+                acc[i] += fftRe_[i] * window_[i];
+            }
+            std::memcpy(ready_[c].data(), acc, static_cast<size_t>(kHop) * sizeof(float));
+            std::memmove(acc, acc + kHop, static_cast<size_t>(kFftSize - kHop) * sizeof(float));
+            std::memset(acc + (kFftSize - kHop), 0, static_cast<size_t>(kHop) * sizeof(float));
+        }
+    }
+
+    void fft(float* re, float* im, bool inverse) const {
+        for (int i = 0; i < kFftSize; ++i) {
+            int j = bitRev_[i];
+            if (j > i) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        const float sign = inverse ? -1.0f : 1.0f;
+        for (int len = 2; len <= kFftSize; len <<= 1) {
+            int halfLen = len >> 1;
+            int step = kFftSize / len;
+            for (int i = 0; i < kFftSize; i += len) {
+                int twIdx = 0;
+                for (int j = 0; j < halfLen; ++j) {
+                    float wr = twRe_[twIdx];
+                    float wi = twIm_[twIdx] * sign;
+                    twIdx += step;
+                    int u = i + j;
+                    int v = u + halfLen;
+                    float tr = re[v] * wr - im[v] * wi;
+                    float ti = re[v] * wi + im[v] * wr;
+                    re[v] = re[u] - tr;
+                    im[v] = im[u] - ti;
+                    re[u] += tr;
+                    im[u] += ti;
+                }
+            }
+        }
+        if (inverse) {
+            constexpr float invN = 1.0f / static_cast<float>(kFftSize);
+            for (int i = 0; i < kFftSize; ++i) {
+                re[i] *= invN;
+                im[i] *= invN;
+            }
+        }
+    }
+
+    bool prepared_ = false;
+    bool hasCapture_ = false;
+    float synthGain_ = 1.0f;
+    uint32_t rng_ = 0x12345679u;
+    uint32_t seedSaved_ = 0x12345679u;
+    int readPos_ = kHop;
+    float prevSampleL_ = 0.0f, prevSampleR_ = 0.0f;
+    float curSampleL_ = 0.0f, curSampleR_ = 0.0f;
+    double fracPos_ = 0.0;
+
+    std::vector<float> window_, twRe_, twIm_, fftRe_, fftIm_;
+    std::vector<int> bitRev_;
+    std::vector<float> mag_[2], outAccum_[2], ready_[2];
+};
+
+// ---------------- Lock-Free 64-Band Log Spectrum Analyzer ----------------
+class SpectrumAnalyzer {
+public:
+    static constexpr int kFftSize = 1024;
+    static constexpr int kHalf = kFftSize / 2;
+
+    SpectrumAnalyzer() {
+        for (auto& b : bands_) b.store(0.0f, std::memory_order_relaxed);
+    }
+
+    void prepare(int sampleRate) {
+        const double sr = static_cast<double>(std::max(8000, sampleRate));
+        constexpr double kTwoPi = 6.28318530717958647692;
+        for (int i = 0; i < kFftSize; ++i) {
+            window_[i] = static_cast<float>(0.5 * (1.0 - std::cos(kTwoPi * i / kFftSize)));
+        }
+        for (int i = 0; i < kFftSize; ++i) {
+            int r = 0;
+            for (int b = 0; b < 10; ++b) r = (r << 1) | ((i >> b) & 1);
+            bitRev_[i] = r;
+        }
+        for (int i = 0; i < kHalf; ++i) {
+            double ang = -kTwoPi * i / kFftSize;
+            twRe_[i] = static_cast<float>(std::cos(ang));
+            twIm_[i] = static_cast<float>(std::sin(ang));
+        }
+
+        const double fMin = 20.0;
+        const double fMax = std::min(20000.0, sr * 0.49);
+        const double logMin = std::log(fMin);
+        const double logSpan = std::log(fMax) - logMin;
+        for (int b = 0; b < kSpectrumBands; ++b) {
+            double u0 = static_cast<double>(b) / static_cast<double>(kSpectrumBands);
+            double u1 = static_cast<double>(b + 1) / static_cast<double>(kSpectrumBands);
+            double f0 = std::exp(logMin + u0 * logSpan);
+            double f1 = std::exp(logMin + u1 * logSpan);
+            int k0 = std::clamp(static_cast<int>(std::floor(f0 * kFftSize / sr)), 1, kHalf);
+            int k1 = std::clamp(static_cast<int>(std::ceil(f1 * kFftSize / sr)), k0, kHalf);
+            binStart_[b] = k0;
+            binEnd_[b] = k1;
+        }
+        reset();
+    }
+
+    void reset() {
+        writePos_ = 0;
+        for (int b = 0; b < kSpectrumBands; ++b) {
+            smoothed_[b] = 0.0f;
+            bands_[b].store(0.0f, std::memory_order_relaxed);
+        }
+    }
+
+    void pushBlock(const float* l, const float* r, int32_t numFrames) {
+        for (int32_t i = 0; i < numFrames; ++i) {
+            inBuf_[writePos_++] = 0.5f * (l[i] + r[i]);
+            if (writePos_ >= kFftSize) {
+                compute();
+                writePos_ = 0;
+            }
+        }
+    }
+
+    void readBands(float* outDst) const {
+        for (int b = 0; b < kSpectrumBands; ++b) {
+            outDst[b] = bands_[b].load(std::memory_order_relaxed);
+        }
+    }
+
+private:
+    void compute() {
+        for (int i = 0; i < kFftSize; ++i) {
+            re_[i] = inBuf_[i] * window_[i];
+            im_[i] = 0.0f;
+        }
+        for (int i = 0; i < kFftSize; ++i) {
+            int j = bitRev_[i];
+            if (j > i) {
+                std::swap(re_[i], re_[j]);
+                std::swap(im_[i], im_[j]);
+            }
+        }
+        for (int len = 2; len <= kFftSize; len <<= 1) {
+            int halfLen = len >> 1;
+            int step = kFftSize / len;
+            for (int i = 0; i < kFftSize; i += len) {
+                int twIdx = 0;
+                for (int j = 0; j < halfLen; ++j) {
+                    float wr = twRe_[twIdx];
+                    float wi = twIm_[twIdx];
+                    twIdx += step;
+                    int u = i + j;
+                    int v = u + halfLen;
+                    float tr = re_[v] * wr - im_[v] * wi;
+                    float ti = re_[v] * wi + im_[v] * wr;
+                    re_[v] = re_[u] - tr;
+                    im_[v] = im_[u] - ti;
+                    re_[u] += tr;
+                    im_[u] += ti;
+                }
+            }
+        }
+
+        // Normalize for Hann-windowed real FFT (~0.25 * N peak for unit sine)
+        constexpr float kNorm = 4.0f / static_cast<float>(kFftSize);
+        for (int b = 0; b < kSpectrumBands; ++b) {
+            float peak = 0.0f;
+            for (int k = binStart_[b]; k <= binEnd_[b]; ++k) {
+                float m = std::sqrt(re_[k] * re_[k] + im_[k] * im_[k]) * kNorm;
+                if (m > peak) peak = m;
+            }
+            // Mild perceptual tilt (+3 dB/oct) so highs stay readable beside heavy bass
+            float db = 20.0f * std::log10(peak + 1e-6f) + (static_cast<float>(b) / static_cast<float>(kSpectrumBands)) * 12.0f;
+            float norm = std::clamp((db + 68.0f) / 64.0f, 0.0f, 1.0f);
+            float prev = smoothed_[b];
+            float coeff = (norm > prev) ? 0.65f : 0.24f;
+            float next = prev + (norm - prev) * coeff;
+            smoothed_[b] = next;
+            bands_[b].store(next, std::memory_order_relaxed);
+        }
+    }
+
+    float inBuf_[kFftSize]{};
+    float window_[kFftSize]{};
+    float re_[kFftSize]{};
+    float im_[kFftSize]{};
+    float twRe_[kHalf]{};
+    float twIm_[kHalf]{};
+    int bitRev_[kFftSize]{};
+    int binStart_[kSpectrumBands]{};
+    int binEnd_[kSpectrumBands]{};
+    float smoothed_[kSpectrumBands]{};
+    std::atomic<float> bands_[kSpectrumBands]{};
+    int writePos_ = 0;
 };

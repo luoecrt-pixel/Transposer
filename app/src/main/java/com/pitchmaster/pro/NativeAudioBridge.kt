@@ -48,10 +48,15 @@ object NativeAudioBridge {
         bandMidSt: Float,
         bandHighSt: Float,
         transientMode: Int,
-        transientAmount: Float
+        transientAmount: Float,
+        curveMix: Float,
+        disperseAmount: Float,
+        disperseFreqHz: Float
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)
+    external fun nativeSetFreeze(enabled: Boolean)
+    external fun nativeGetSpectrum(): FloatArray
 
     external fun nativeStartLiveRecord(wavPath: String): String
     external fun nativeStopLiveRecord()

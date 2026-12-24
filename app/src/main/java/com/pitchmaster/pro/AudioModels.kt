@@ -21,7 +21,7 @@ enum class TransientMode(val id: Int, val label: String, val desc: String) {
     OFF(0, "Выкл", "Выраженность ударов и атак не изменяется."),
     WIDEBAND(1, "Обычный", "Быстрый регулятор атак по всему спектру, без задержки."),
     MULTIBAND(2, "3 полосы", "Раздельно для низа, середины и верха — бас не мешает смягчать хэты."),
-    HPSS(3, "HPSS", "Спектральное разделение ударных и тянущихся нот (глубже гасит биты, задержка ~43 мс).")
+    HPSS(3, "HPSS", "Спектральное разделение ударных и нот с порогом защиты синтов (~75 мс задержки).")
 }
 
 enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
@@ -162,7 +162,11 @@ data class DspState(
     val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes(),
     // Transient / beat shaping
     val transientMode: TransientMode = TransientMode.OFF,
-    val transientAmount: Float = 0f // -1f..+1f
+    val transientAmount: Float = 0f, // -1f..+1f
+    val curveMix: Float = 1f,        // 0f..1f dry/wet for pitch curve
+    // Phase dispersion ("solid-body" all-pass chain)
+    val disperseAmount: Float = 0f,  // 0f..1f
+    val disperseFreqHz: Float = 400f // 60f..4000f
 )
 
 data class UserPreset(

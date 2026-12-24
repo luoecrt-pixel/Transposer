@@ -6,6 +6,7 @@
 #include <vector>
 
 static constexpr int kCurveNodeCount = 6;
+static constexpr int kSpectrumBands = 64;
 
 enum class EngineType : int {
     RUBBERBAND_R3 = 0,
@@ -94,9 +95,15 @@ struct DspParams {
     float bandMidSt = 0.0f;    // -12..+12 semitones (300 Hz .. 3 kHz)
     float bandHighSt = 0.0f;   // -12..+12 semitones (> 3 kHz)
 
+    float curveMix = 1.0f;     // 0..1.0 dry/wet mix for parametric curve
+
     // Transient / beat shaping (0=Off, 1=Wideband, 2=3-band, 3=HPSS)
     int transientMode = 0;
     float transientAmount = 0.0f; // -1.0..+1.0 (-100%..+100%)
+
+    // Phase dispersion (cascaded all-pass "solid-body" medium)
+    float disperseAmount = 0.0f;  // 0..1.0
+    float disperseFreqHz = 400.0f; // 80..4000 Hz
 };
 
 struct AudioTrackInfo {

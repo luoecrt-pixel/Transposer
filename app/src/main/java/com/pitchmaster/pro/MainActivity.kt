@@ -64,7 +64,9 @@ private val Accent = Color(0xFF38BDF8)       // Pitch / Tempo / primary
 private val AccentEngine = Color(0xFF818CF8) // Indigo: DSP engine & formants
 private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
 private val AccentBeat = Color(0xFFFB923C)   // Orange: Transients / beats
-private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
+private val AccentDisperse = Color(0xFFFACC15) // Gold: Phase dispersion
+private val AccentFreeze = Color(0xFF67E8F9)   // Ice: Spectral freeze
+private val AccentFreq = Color(0xFF2DD4BF)     // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
 private val AccentGreen = Color(0xFF34D399)  // Emerald: Output & export
 private val AccentWarn = Color(0xFFFBBF24)   // Amber: Warnings & bypass
@@ -269,6 +271,25 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                         ) { vm.updateDsp { it.copy(bypass = !it.bypass) } }
                     }
 
+                    if (ui.isFrozen) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(AccentFreeze.copy(alpha = 0.14f))
+                                .border(1.dp, AccentFreeze.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Rounded.AcUnit, null, tint = AccentFreeze, modifier = Modifier.size(14.dp))
+                                Text("Момент заморожен — крутите тон, сдвиг или волну", fontSize = 11.sp, color = Color.White)
+                            }
+                        }
+                    }
+
                     if (ui.isLiveRecording) {
                         Spacer(Modifier.height(8.dp))
                         Row(
@@ -306,6 +327,13 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     onSelect = { vm.selectSlot(it) }
                 )
                 UtilityChip(
+                    label = "Freeze",
+                    icon = Icons.Rounded.AcUnit,
+                    enabled = ui.track.isLoaded && !ui.isExporting && !ui.isLoading,
+                    active = ui.isFrozen,
+                    accent = AccentFreeze
+                ) { vm.toggleFreeze() }
+                UtilityChip(
                     label = "Назад",
                     icon = Icons.Rounded.Undo,
                     enabled = ui.canUndo,
@@ -321,7 +349,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 UtilityChip(
                     label = "Сброс",
                     icon = Icons.Rounded.RestartAlt,
-                    enabled = isModified || ui.dsp.bypass,
+                    enabled = isModified || ui.dsp.bypass || ui.isFrozen,
                     accent = AccentWarn
                 ) { vm.resetAllDsp() }
             }
@@ -355,6 +383,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
 
             ProScreenContent(
                 dsp = ui.dsp,
+                spectrum = ui.spectrum,
                 vm = vm,
                 showExpert = showExpert,
                 compactMode = compactMode,
@@ -511,6 +540,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
 @Composable
 private fun ProScreenContent(
     dsp: DspState,
+    spectrum: List<Float>,
     vm: MainViewModel,
     showExpert: Boolean,
     compactMode: Boolean,
@@ -528,6 +558,7 @@ private fun ProScreenContent(
     val engineActive = dsp.preserveFormants && dsp.engine != AudioEngineType.TAPE_SINC
     val modActive = dsp.pitchModMode != PitchModMode.OFF
     val beatActive = dsp.transientMode != TransientMode.OFF && abs(dsp.transientAmount) > 0.005f
+    val disperseActive = dsp.disperseAmount > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
     val outputActive = abs(dsp.gainDb) > 0.05f
@@ -808,9 +839,17 @@ private fun ProScreenContent(
                 )
             }
             PitchModMode.CURVE -> {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
+                LabeledSlider(
+                    label = "Подмешивание (Mix)",
+                    value = dsp.curveMix,
+                    range = 0f..1f,
+                    valueText = "${(dsp.curveMix * 100f).roundToInt()}%",
+                    accent = AccentMod
+                ) { v -> vm.updateDsp { it.copy(curveMix = v) } }
                 PitchCurveEditor(
                     nodes = dsp.curveNodes,
+                    spectrum = spectrum,
                     selectedIndex = selectedCurveNode,
                     onSelect = onSelectCurveNode,
                     onNodeChange = { idx, fn -> vm.updateCurveNode(idx, fn) },
@@ -875,7 +914,50 @@ private fun ProScreenContent(
         }
     }
 
-    // 5. Frequency Shift (Teal)
+    // 5. Phase Dispersion (Gold)
+    val dispPct = (dsp.disperseAmount * 100f).roundToInt()
+    ModuleCard(
+        title = "Дисперсия",
+        icon = Icons.Rounded.GraphicEq,
+        accent = AccentDisperse,
+        isActive = disperseActive,
+        statusText = if (disperseActive) "$dispPct% • ${dsp.disperseFreqHz.roundToInt()} Гц" else "Выкл",
+        compactMode = compactMode,
+        onReset = if (disperseActive) {
+            { vm.updateDsp(forceUndo = true) { it.copy(disperseAmount = 0f, disperseFreqHz = 400f) } }
+        } else null
+    ) {
+        EffectSlider(
+            title = "Сила дисперсии",
+            desc = "Сдвигает фазы частот без изменения громкости — как звук внутри упругой пластины или пружины. Смягчает острые удары.",
+            valueText = "$dispPct%",
+            value = dsp.disperseAmount,
+            range = 0f..1f,
+            accent = AccentDisperse,
+            onChange = { v -> vm.updateDsp { it.copy(disperseAmount = v) } },
+            onReset = { vm.updateDsp(forceUndo = true) { it.copy(disperseAmount = 0f) } },
+            showReset = false
+        )
+        if (disperseActive) {
+            val fMin = ln(60.0)
+            val fMax = ln(4000.0)
+            val fFrac = ((ln(dsp.disperseFreqHz.toDouble().coerceIn(60.0, 4000.0)) - fMin) / (fMax - fMin)).toFloat()
+            val hzInt = dsp.disperseFreqHz.roundToInt()
+            val hzLabel = if (hzInt >= 1000) String.format("%.1f кГц", hzInt / 1000f) else "$hzInt Гц"
+            LabeledSlider(
+                label = "Центр задержки",
+                value = fFrac,
+                range = 0f..1f,
+                valueText = hzLabel,
+                accent = AccentDisperse
+            ) { u ->
+                val newHz = exp(fMin + u.coerceIn(0f, 1f) * (fMax - fMin)).toFloat()
+                vm.updateDsp { it.copy(disperseFreqHz = newHz) }
+            }
+        }
+    }
+
+    // 6. Frequency Shift (Teal)
     ModuleCard(
         title = "Сдвиг частот (Гц)",
         icon = Icons.Rounded.Waves,
@@ -1014,6 +1096,7 @@ private fun formatCurveFreq(hz: Float): String {
 @Composable
 private fun PitchCurveEditor(
     nodes: List<PitchCurveNode>,
+    spectrum: List<Float>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onNodeChange: (Int, (PitchCurveNode) -> PitchCurveNode) -> Unit,
@@ -1118,6 +1201,34 @@ private fun PitchCurveEditor(
         val plotW = (size.width - padLeft - padRight).coerceAtLeast(1f)
         val plotH = (size.height - padTop - padBottom).coerceAtLeast(1f)
         val zeroY = padTop + plotH * 0.5f
+
+        // Live background spectrum (64 log-spaced bands, 20 Hz .. 20 kHz)
+        if (spectrum.size >= 2) {
+            val specLine = Path()
+            val specFill = Path()
+            val bottomY = padTop + plotH
+            val last = spectrum.size - 1
+            for (i in 0..last) {
+                val frac = i.toFloat() / last.toFloat()
+                val x = padLeft + frac * plotW
+                val amp = spectrum[i].coerceIn(0f, 1f)
+                val y = bottomY - amp * plotH * 0.92f
+                if (i == 0) {
+                    specLine.moveTo(x, y)
+                    specFill.moveTo(x, bottomY)
+                    specFill.lineTo(x, y)
+                } else {
+                    specLine.lineTo(x, y)
+                    specFill.lineTo(x, y)
+                }
+            }
+            specFill.lineTo(padLeft + plotW, bottomY)
+            specFill.close()
+            clipRect(left = padLeft, top = padTop, right = padLeft + plotW, bottom = bottomY) {
+                drawPath(specFill, AccentMod.copy(alpha = 0.16f))
+                drawPath(specLine, AccentMod.copy(alpha = 0.36f), style = Stroke(width = 1.2f))
+            }
+        }
 
         // Vertical frequency grid (log scale)
         val vFreqs = listOf(31 to "31", 63 to "63", 125 to "125", 250 to "250", 500 to "500", 1000 to "1k", 2000 to "2k", 4000 to "4k", 8000 to "8k", 16000 to "16k")

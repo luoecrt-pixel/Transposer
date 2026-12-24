@@ -116,7 +116,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jfloat freqShiftHz,
     jint pitchModMode, jfloat driftDepth, jfloat driftSpeed,
     jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt,
-    jint transientMode, jfloat transientAmount
+    jint transientMode, jfloat transientAmount,
+    jfloat curveMix, jfloat disperseAmount, jfloat disperseFreqHz
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -144,6 +145,9 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.bandHighSt = bandHighSt;
     p.transientMode = std::clamp(static_cast<int>(transientMode), 0, 3);
     p.transientAmount = std::clamp(static_cast<float>(transientAmount), -1.0f, 1.0f);
+    p.curveMix = std::clamp(static_cast<float>(curveMix), 0.0f, 1.0f);
+    p.disperseAmount = std::clamp(static_cast<float>(disperseAmount), 0.0f, 1.0f);
+    p.disperseFreqHz = std::clamp(static_cast<float>(disperseFreqHz), 60.0f, 4000.0f);
     gEngine->updateParams(p);
 }
 
@@ -167,6 +171,20 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdatePitchCurve(
     }
     env->ReleaseFloatArrayElements(packed, vals, JNI_ABORT);
     gEngine->updatePitchCurve(nodes);
+}
+
+JNIEXPORT void JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeSetFreeze(JNIEnv*, jobject, jboolean enabled) {
+    if (gEngine) gEngine->setFreeze(enabled == JNI_TRUE);
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeGetSpectrum(JNIEnv* env, jobject) {
+    jfloatArray arr = env->NewFloatArray(kSpectrumBands);
+    float buf[kSpectrumBands]{};
+    if (gEngine) gEngine->getSpectrum(buf);
+    env->SetFloatArrayRegion(arr, 0, kSpectrumBands, buf);
+    return arr;
 }
 
 JNIEXPORT jstring JNICALL
