@@ -48,7 +48,15 @@ object NativeAudioBridge {
         bandMidSt: Float,
         bandHighSt: Float,
         hpssAmount: Float,
-        curveDepth: Float
+        curveDepth: Float,
+        futureMode: Int,
+        futureAmount: Float,
+        futureHorizonMs: Float,
+        gravityAmount: Float,
+        gravityCenters: Int,
+        ghostMode: Int,
+        ghostAmount: Float,
+        ghostMuteDrums: Boolean
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)

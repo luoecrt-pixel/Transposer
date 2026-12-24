@@ -594,7 +594,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             bandMidSt = d.bandMidSt,
             bandHighSt = d.bandHighSt,
             hpssAmount = d.hpssAmount,
-            curveDepth = d.curveDepth
+            curveDepth = d.curveDepth,
+            futureMode = d.futureMode.id,
+            futureAmount = d.futureAmount,
+            futureHorizonMs = d.futureHorizonMs,
+            gravityAmount = d.gravityAmount,
+            gravityCenters = d.gravityCenters,
+            ghostMode = d.ghostMode.id,
+            ghostAmount = d.ghostAmount,
+            ghostMuteDrums = d.ghostMuteDrums
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -639,6 +647,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("bandHighSt", s.bandHighSt.toDouble())
                 put("hpssAmount", s.hpssAmount.toDouble())
                 put("curveDepth", s.curveDepth.toDouble())
+                put("futureMode", s.futureMode.id)
+                put("futureAmount", s.futureAmount.toDouble())
+                put("futureHorizonMs", s.futureHorizonMs.toDouble())
+                put("gravityAmount", s.gravityAmount.toDouble())
+                put("gravityCenters", s.gravityCenters)
+                put("ghostMode", s.ghostMode.id)
+                put("ghostAmount", s.ghostAmount.toDouble())
+                put("ghostMuteDrums", s.ghostMuteDrums)
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -715,7 +731,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     o.has("hpssAmount") -> o.optDouble("hpssAmount", 0.0).toFloat()
                                     o.optInt("transientMode", 0) == 3 -> o.optDouble("transientAmount", 0.0).toFloat()
                                     else -> 0f
-                                }.coerceIn(-1f, 1f)
+                                }.coerceIn(-1f, 1f),
+                                futureMode = FutureMode.entries.firstOrNull {
+                                    it.id == o.optInt("futureMode", 0)
+                                } ?: FutureMode.OFF,
+                                futureAmount = o.optDouble("futureAmount", 0.0).toFloat().coerceIn(0f, 1f),
+                                futureHorizonMs = o.optDouble("futureHorizonMs", 350.0).toFloat().coerceIn(50f, 1500f),
+                                gravityAmount = o.optDouble("gravityAmount", 0.0).toFloat().coerceIn(0f, 1f),
+                                gravityCenters = o.optInt("gravityCenters", 8).coerceIn(2, 16),
+                                ghostMode = GhostMode.entries.firstOrNull {
+                                    it.id == o.optInt("ghostMode", 0)
+                                } ?: GhostMode.OFF,
+                                ghostAmount = o.optDouble("ghostAmount", 0.0).toFloat().coerceIn(0f, 1f),
+                                ghostMuteDrums = o.optBoolean("ghostMuteDrums", true)
                             )
                         )
                     )

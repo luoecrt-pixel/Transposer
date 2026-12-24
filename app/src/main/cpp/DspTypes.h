@@ -21,6 +21,20 @@ enum class PitchModMode : int {
     CURVE = 3
 };
 
+enum class FutureMode : int {
+    OFF = 0,
+    SHADOW = 1,
+    BREATH = 2,
+    BOTH = 3
+};
+
+enum class GhostMode : int {
+    OFF = 0,
+    PITCH = 1,
+    FREQ = 2,
+    SQUEEZE = 3
+};
+
 enum class DitherMode : int {
     NONE = 0,
     TPDF = 1,
@@ -92,6 +106,20 @@ struct DspParams {
 
     // HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
     float hpssAmount = 0.0f;
+
+    // Future reading (lookahead shadow / pre-breath)
+    int futureMode = 0;           // FutureMode: 0=Off, 1=Shadow, 2=Breath, 3=Both
+    float futureAmount = 0.0f;    // 0..1.0
+    float futureHorizonMs = 350.0f; // 50..1500 ms
+
+    // Spectral gravity (crystallization toward dominant peaks)
+    float gravityAmount = 0.0f;   // 0..1.0
+    int gravityCenters = 8;       // 2..16
+
+    // Ghost drummer (hidden HPSS beats deform the harmonic body)
+    int ghostMode = 0;            // GhostMode: 0=Off, 1=Pitch, 2=Freq, 3=Squeeze
+    float ghostAmount = 0.0f;     // 0..1.0
+    bool ghostMuteDrums = true;
 };
 
 struct AudioTrackInfo {

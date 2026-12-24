@@ -63,7 +63,10 @@ private val BorderSubtle = Color(0xFF232E47)
 private val Accent = Color(0xFF38BDF8)       // Pitch / Tempo / primary
 private val AccentEngine = Color(0xFF818CF8) // Indigo: DSP engine & formants
 private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
-private val AccentBeat = Color(0xFFFB923C)   // Orange: Transients / beats
+private val AccentFuture = Color(0xFF22D3EE)  // Cyan: Future reading
+private val AccentGravity = Color(0xFFEAB308) // Gold: Spectral gravity
+private val AccentBeat = Color(0xFFFB923C)    // Orange: Transients / beats
+private val AccentGhost = Color(0xFFF87171)   // Coral: Ghost drummer
 private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
 private val AccentGreen = Color(0xFF34D399)  // Emerald: Output & export
@@ -528,8 +531,11 @@ private fun ProScreenContent(
         AudioEngineType.TAPE_SINC -> "Tape"
     }
     val engineActive = dsp.preserveFormants && dsp.engine != AudioEngineType.TAPE_SINC
+    val futureActive = dsp.futureMode != FutureMode.OFF && dsp.futureAmount > 0.005f
     val modActive = dsp.pitchModMode != PitchModMode.OFF
+    val gravityActive = dsp.gravityAmount > 0.005f
     val beatActive = abs(dsp.hpssAmount) > 0.005f
+    val ghostActive = dsp.ghostMode != GhostMode.OFF && dsp.ghostAmount > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
     val outputActive = abs(dsp.gainDb) > 0.05f
@@ -705,6 +711,67 @@ private fun ProScreenContent(
         }
     }
 
+    // Future Reading (Cyan)
+    val futPct = (dsp.futureAmount * 100f).roundToInt()
+    val futStatus = when {
+        dsp.futureMode == FutureMode.OFF -> "Выкл"
+        futPct == 0 -> "${dsp.futureMode.label} 0%"
+        else -> "${dsp.futureMode.label} $futPct%"
+    }
+    ModuleCard(
+        title = "Чтение будущего",
+        icon = Icons.Rounded.FastForward,
+        accent = AccentFuture,
+        isActive = futureActive,
+        statusText = futStatus,
+        compactMode = compactMode,
+        onReset = if (dsp.futureMode != FutureMode.OFF) {
+            { vm.updateDsp(forceUndo = true) { it.copy(futureMode = FutureMode.OFF, futureAmount = 0f, futureHorizonMs = 350f) } }
+        } else null
+    ) {
+        Text(
+            dsp.futureMode.desc,
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            FutureMode.entries.forEach { mode ->
+                ModeChip(
+                    label = mode.label,
+                    selected = dsp.futureMode == mode,
+                    accent = AccentFuture
+                ) {
+                    vm.updateDsp(forceUndo = true) { d ->
+                        val nextAmt = if (mode != FutureMode.OFF && d.futureAmount < 0.01f) 0.55f else d.futureAmount
+                        d.copy(futureMode = mode, futureAmount = nextAmt)
+                    }
+                }
+            }
+        }
+        if (dsp.futureMode != FutureMode.OFF) {
+            Spacer(Modifier.height(8.dp))
+            LabeledSlider(
+                label = "Сила",
+                value = dsp.futureAmount,
+                range = 0f..1f,
+                valueText = "$futPct%",
+                accent = AccentFuture
+            ) { v -> vm.updateDsp { it.copy(futureAmount = v) } }
+            LabeledSlider(
+                label = "Горизонт",
+                value = dsp.futureHorizonMs,
+                range = 50f..1500f,
+                valueText = "${dsp.futureHorizonMs.roundToInt()} мс",
+                accent = AccentFuture
+            ) { v -> vm.updateDsp { it.copy(futureHorizonMs = v) } }
+        }
+    }
+
     // 3. Pitch Modulation (Violet)
     ModuleCard(
         title = "Модуляция тона",
@@ -834,6 +901,41 @@ private fun ProScreenContent(
         }
     }
 
+    // Spectral Gravity (Gold)
+    val gravPct = (dsp.gravityAmount * 100f).roundToInt()
+    ModuleCard(
+        title = "Спектральная гравитация",
+        icon = Icons.Rounded.Grain,
+        accent = AccentGravity,
+        isActive = gravityActive,
+        statusText = if (gravityActive) "$gravPct% • ${dsp.gravityCenters} ц." else "Выкл",
+        compactMode = compactMode,
+        onReset = if (gravityActive) {
+            { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f, gravityCenters = 8) } }
+        } else null
+    ) {
+        EffectSlider(
+            title = "Кристаллизация",
+            desc = "Слабые частоты притягиваются к главным пикам самого трека без чужих нот и потери громкости.",
+            valueText = "$gravPct%",
+            value = dsp.gravityAmount,
+            range = 0f..1f,
+            accent = AccentGravity,
+            onChange = { v -> vm.updateDsp { it.copy(gravityAmount = v) } },
+            onReset = { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f) } },
+            showReset = false
+        )
+        if (gravityActive) {
+            LabeledSlider(
+                label = "Центры притяжения",
+                value = dsp.gravityCenters.toFloat(),
+                range = 2f..16f,
+                valueText = "${dsp.gravityCenters}",
+                accent = AccentGravity
+            ) { v -> vm.updateDsp { it.copy(gravityCenters = v.roundToInt().coerceIn(2, 16)) } }
+        }
+    }
+
     // 4. Transients / Beats — HPSS only (Orange)
     val beatPct = (dsp.hpssAmount * 100f).roundToInt()
     val beatStatus = if (beatPct == 0) "Выкл" else String.format("%+d%%", beatPct)
@@ -860,6 +962,73 @@ private fun ProScreenContent(
             onReset = { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } },
             showReset = false
         )
+    }
+
+    // Ghost Drummer (Coral)
+    val ghostPct = (dsp.ghostAmount * 100f).roundToInt()
+    val ghostStatus = when {
+        dsp.ghostMode == GhostMode.OFF -> "Выкл"
+        ghostPct == 0 -> "${dsp.ghostMode.label} 0%"
+        else -> "${dsp.ghostMode.label} $ghostPct%"
+    }
+    ModuleCard(
+        title = "Призрачный ударник",
+        icon = Icons.Rounded.GraphicEq,
+        accent = AccentGhost,
+        isActive = ghostActive,
+        statusText = ghostStatus,
+        compactMode = compactMode,
+        onReset = if (dsp.ghostMode != GhostMode.OFF) {
+            { vm.updateDsp(forceUndo = true) { it.copy(ghostMode = GhostMode.OFF, ghostAmount = 0f, ghostMuteDrums = true) } }
+        } else null
+    ) {
+        Text(
+            dsp.ghostMode.desc,
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            GhostMode.entries.forEach { mode ->
+                ModeChip(
+                    label = mode.label,
+                    selected = dsp.ghostMode == mode,
+                    accent = AccentGhost
+                ) {
+                    vm.updateDsp(forceUndo = true) { d ->
+                        val nextAmt = if (mode != GhostMode.OFF && d.ghostAmount < 0.01f) 0.65f else d.ghostAmount
+                        d.copy(ghostMode = mode, ghostAmount = nextAmt)
+                    }
+                }
+            }
+        }
+        if (dsp.ghostMode != GhostMode.OFF) {
+            Spacer(Modifier.height(8.dp))
+            LabeledSlider(
+                label = "Сила воздействия",
+                value = dsp.ghostAmount,
+                range = 0f..1f,
+                valueText = "$ghostPct%",
+                accent = AccentGhost
+            ) { v -> vm.updateDsp { it.copy(ghostAmount = v) } }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("Скрыть сами удары (HPSS)", fontSize = 13.sp)
+                Switch(
+                    checked = dsp.ghostMuteDrums,
+                    onCheckedChange = { v -> vm.updateDsp(forceUndo = true) { it.copy(ghostMuteDrums = v) } },
+                    colors = accentSwitchColors(AccentGhost),
+                    modifier = Modifier.scale(0.88f)
+                )
+            }
+        }
     }
 
     // 5. Frequency Shift (Teal)

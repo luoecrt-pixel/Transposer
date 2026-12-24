@@ -116,7 +116,10 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jfloat freqShiftHz,
     jint pitchModMode, jfloat driftDepth, jfloat driftSpeed,
     jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt,
-    jfloat hpssAmount, jfloat curveDepth
+    jfloat hpssAmount, jfloat curveDepth,
+    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs,
+    jfloat gravityAmount, jint gravityCenters,
+    jint ghostMode, jfloat ghostAmount, jboolean ghostMuteDrums
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -144,6 +147,14 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.bandHighSt = bandHighSt;
     p.hpssAmount = std::clamp(static_cast<float>(hpssAmount), -1.0f, 1.0f);
     p.curveDepth = std::clamp(static_cast<float>(curveDepth), 0.0f, 1.0f);
+    p.futureMode = std::clamp(static_cast<int>(futureMode), 0, 3);
+    p.futureAmount = std::clamp(static_cast<float>(futureAmount), 0.0f, 1.0f);
+    p.futureHorizonMs = std::clamp(static_cast<float>(futureHorizonMs), 50.0f, 1500.0f);
+    p.gravityAmount = std::clamp(static_cast<float>(gravityAmount), 0.0f, 1.0f);
+    p.gravityCenters = std::clamp(static_cast<int>(gravityCenters), 2, 16);
+    p.ghostMode = std::clamp(static_cast<int>(ghostMode), 0, 3);
+    p.ghostAmount = std::clamp(static_cast<float>(ghostAmount), 0.0f, 1.0f);
+    p.ghostMuteDrums = ghostMuteDrums == JNI_TRUE;
     gEngine->updateParams(p);
 }
 

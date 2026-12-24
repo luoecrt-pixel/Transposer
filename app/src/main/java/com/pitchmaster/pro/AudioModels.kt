@@ -17,6 +17,20 @@ enum class PitchModMode(val id: Int, val label: String) {
     CURVE(3, "Кривая")
 }
 
+enum class FutureMode(val id: Int, val label: String, val desc: String) {
+    OFF(0, "Выкл", "Подсматривает вперёд по треку, чтобы притягивать будущие аккорды или вдыхать перед ударом."),
+    SHADOW(1, "Тень", "В настоящее просачивается мягкая размытая тень ещё не прозвучавших нот."),
+    BREATH(2, "Вдох", "Перед сильным ударом трек на мгновение проваливается по громкости — как вдох."),
+    BOTH(3, "Оба", "Тень будущих аккордов и вдох перед резкими ударами одновременно.")
+}
+
+enum class GhostMode(val id: Int, val label: String, val desc: String) {
+    OFF(0, "Выкл", "Скрывает удары через HPSS и превращает их энергию в невидимую деформацию тела музыки."),
+    PITCH(1, "Тон", "Каждый исчезнувший удар на мгновение прогибает высоту вниз."),
+    FREQ(2, "Сдвиг Гц", "Каждый удар даёт короткую негармоническую дрожь сдвига частот."),
+    SQUEEZE(3, "Сжатие", "Каждый удар сжимает громкость и пространство реверберации вокруг себя.")
+}
+
 enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
     LOW_SHELF(0, "Полка ↓", "Low shelf"),
     BELL(1, "Колокол", "Bell"),
@@ -155,7 +169,18 @@ data class DspState(
     val curveNodes: List<PitchCurveNode> = defaultPitchCurveNodes(),
     val curveDepth: Float = 1f, // 0f..1f scale factor for pitch curve shifts
     // HPSS percussive / beat balance (-1f..+1f; 0 = bypassed)
-    val hpssAmount: Float = 0f
+    val hpssAmount: Float = 0f,
+    // Future reading
+    val futureMode: FutureMode = FutureMode.OFF,
+    val futureAmount: Float = 0f,
+    val futureHorizonMs: Float = 350f,
+    // Spectral gravity
+    val gravityAmount: Float = 0f,
+    val gravityCenters: Int = 8,
+    // Ghost drummer
+    val ghostMode: GhostMode = GhostMode.OFF,
+    val ghostAmount: Float = 0f,
+    val ghostMuteDrums: Boolean = true
 )
 
 data class UserPreset(
