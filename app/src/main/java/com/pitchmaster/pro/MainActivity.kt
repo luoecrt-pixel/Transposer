@@ -64,8 +64,7 @@ private val BorderSubtle = Color(0xFF232E47)
 private val Accent = Color(0xFF38BDF8)       // Pitch / Tempo / primary
 private val AccentEngine = Color(0xFF818CF8) // Indigo: DSP engine & formants
 private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
-private val AccentTime = Color(0xFF22D3EE)    // Cyan: Time fabric
-private val AccentBody = Color(0xFFEAB308)    // Gold: Body inversion
+private val AccentFuture = Color(0xFF22D3EE)  // Cyan: Future reading
 private val AccentBeat = Color(0xFFFB923C)    // Orange: Transients / beats
 private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
@@ -502,6 +501,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
         ExportBottomSheet(
             track = ui.track,
             settings = ui.exportSettings,
+            isBypassed = ui.dsp.bypass,
             onUpdate = { vm.updateExportSettings(it) },
             onDismiss = { showExportSheet = false },
             onConfirm = {
@@ -531,10 +531,12 @@ private fun ProScreenContent(
         AudioEngineType.TAPE_SINC -> "Tape"
     }
     val engineActive = dsp.preserveFormants && dsp.engine != AudioEngineType.TAPE_SINC
-    val timeActive = dsp.timeFabricMode != TimeFabricMode.OFF && dsp.timeFabricAmount > 0.005f
+    val futureActive = dsp.futureMode != FutureMode.OFF && dsp.futureAmount > 0.005f
     val modActive = dsp.pitchModMode != PitchModMode.OFF
-    val bodyActive = dsp.bodyMode != BodyMode.OFF && dsp.bodyAmount > 0.005f
-    val beatActive = abs(dsp.hpssAmount) > 0.005f
+    val beatActive = abs(dsp.hpssAmount) > 0.005f ||
+        abs(dsp.hpssLow) > 0.005f ||
+        abs(dsp.hpssMid) > 0.005f ||
+        abs(dsp.hpssHigh) > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
     val outputActive = abs(dsp.gainDb) > 0.05f
@@ -558,10 +560,11 @@ private fun ProScreenContent(
                 Text("Тональность (полутоны)", fontWeight = FontWeight.Medium, fontSize = 13.sp)
                 ValuePill(String.format("%+.2f ст", dsp.pitchSemitones), Accent) { onEditField("pitch") }
             }
+            val maxPitch = if (dsp.linkPitchTempo) 19.02f else 24f
             Slider(
-                value = dsp.pitchSemitones,
+                value = dsp.pitchSemitones.coerceIn(-24f, maxPitch),
                 onValueChange = { vm.setPitch(it) },
-                valueRange = -24f..24f,
+                valueRange = -24f..maxPitch,
                 colors = accentSliderColors(Accent)
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -666,9 +669,9 @@ private fun ProScreenContent(
             }
             if (dsp.preserveFormants) {
                 LabeledSlider(
-                    label = "Сдвиг формант",
-                    value = dsp.formantSemitones,
-                    range = -12f..12f,
+                    label = "Сдвиг формант (от оригинала)",
+                    value = dsp.formantSemitones.coerceIn(-30f, 12f),
+                    range = -30f..12f,
                     valueText = String.format("%+.1f ст", dsp.formantSemitones),
                     accent = AccentEngine
                 ) { v -> vm.updateDsp { it.copy(formantSemitones = v) } }
@@ -710,35 +713,26 @@ private fun ProScreenContent(
         }
     }
 
-    // Time Fabric (Cyan)
-    val tfPct = (dsp.timeFabricAmount * 100f).roundToInt()
-    val tfStatus = when {
-        dsp.timeFabricMode == TimeFabricMode.OFF -> "Выкл"
-        tfPct == 0 -> "${dsp.timeFabricMode.label} 0%"
-        else -> "${dsp.timeFabricMode.label} $tfPct%"
+    // Future Reading (Cyan)
+    val futPct = (dsp.futureAmount * 100f).roundToInt()
+    val futStatus = when {
+        dsp.futureMode == FutureMode.OFF -> "Выкл"
+        futPct == 0 -> "${dsp.futureMode.label} 0%"
+        else -> "${dsp.futureMode.label} $futPct%"
     }
     ModuleCard(
-        title = "Ткань времени",
+        title = "Чтение будущего",
         icon = Icons.Rounded.FastForward,
-        accent = AccentTime,
-        isActive = timeActive,
-        statusText = tfStatus,
+        accent = AccentFuture,
+        isActive = futureActive,
+        statusText = futStatus,
         compactMode = compactMode,
-        onReset = if (dsp.timeFabricMode != TimeFabricMode.OFF) {
-            {
-                vm.updateDsp(forceUndo = true) {
-                    it.copy(
-                        timeFabricMode = TimeFabricMode.OFF,
-                        timeFabricAmount = 0f,
-                        timeFabricHorizonMs = 400f,
-                        timeFabricBrightnessHz = 2400f
-                    )
-                }
-            }
+        onReset = if (dsp.futureMode != FutureMode.OFF) {
+            { vm.updateDsp(forceUndo = true) { it.copy(futureMode = FutureMode.OFF, futureAmount = 0f, futureHorizonMs = 350f, futureBrightnessHz = 2400f) } }
         } else null
     ) {
         Text(
-            dsp.timeFabricMode.desc,
+            dsp.futureMode.desc,
             fontSize = 11.sp,
             color = TextMuted,
             lineHeight = 15.sp
@@ -748,55 +742,50 @@ private fun ProScreenContent(
             Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            TimeFabricMode.entries.forEach { mode ->
+            FutureMode.entries.forEach { mode ->
                 ModeChip(
                     label = mode.label,
-                    selected = dsp.timeFabricMode == mode,
-                    accent = AccentTime
+                    selected = dsp.futureMode == mode,
+                    accent = AccentFuture
                 ) {
                     vm.updateDsp(forceUndo = true) { d ->
-                        val nextAmt = if (mode != TimeFabricMode.OFF && d.timeFabricAmount < 0.01f) 0.60f else d.timeFabricAmount
-                        d.copy(timeFabricMode = mode, timeFabricAmount = nextAmt)
+                        val nextAmt = if (mode != FutureMode.OFF && d.futureAmount < 0.01f) 0.55f else d.futureAmount
+                        d.copy(futureMode = mode, futureAmount = nextAmt)
                     }
                 }
             }
         }
-        if (dsp.timeFabricMode != TimeFabricMode.OFF) {
+        if (dsp.futureMode != FutureMode.OFF) {
             Spacer(Modifier.height(8.dp))
             LabeledSlider(
                 label = "Сила",
-                value = dsp.timeFabricAmount,
+                value = dsp.futureAmount,
                 range = 0f..1f,
-                valueText = "$tfPct%",
-                accent = AccentTime
-            ) { v -> vm.updateDsp { it.copy(timeFabricAmount = v) } }
-            if (dsp.timeFabricMode == TimeFabricMode.SHADOW || dsp.timeFabricMode == TimeFabricMode.WEAVE) {
-                LabeledSlider(
-                    label = "Горизонт",
-                    value = dsp.timeFabricHorizonMs,
-                    range = 50f..1500f,
-                    valueText = "${dsp.timeFabricHorizonMs.roundToInt()} мс",
-                    accent = AccentTime
-                ) { v -> vm.updateDsp { it.copy(timeFabricHorizonMs = v) } }
-            }
-            if (dsp.timeFabricMode == TimeFabricMode.SHADOW ||
-                dsp.timeFabricMode == TimeFabricMode.MEMORY ||
-                dsp.timeFabricMode == TimeFabricMode.WEAVE
-            ) {
+                valueText = "$futPct%",
+                accent = AccentFuture
+            ) { v -> vm.updateDsp { it.copy(futureAmount = v) } }
+            LabeledSlider(
+                label = "Горизонт",
+                value = dsp.futureHorizonMs,
+                range = 50f..1500f,
+                valueText = "${dsp.futureHorizonMs.roundToInt()} мс",
+                accent = AccentFuture
+            ) { v -> vm.updateDsp { it.copy(futureHorizonMs = v) } }
+            if (dsp.futureMode == FutureMode.SHADOW || dsp.futureMode == FutureMode.BOTH) {
                 val bMin = ln(300.0)
                 val bMax = ln(12000.0)
-                val bFrac = ((ln(dsp.timeFabricBrightnessHz.toDouble().coerceIn(300.0, 12000.0)) - bMin) / (bMax - bMin)).toFloat()
-                val bHz = dsp.timeFabricBrightnessHz.roundToInt()
+                val bFrac = ((ln(dsp.futureBrightnessHz.toDouble().coerceIn(300.0, 12000.0)) - bMin) / (bMax - bMin)).toFloat()
+                val bHz = dsp.futureBrightnessHz.roundToInt()
                 val bLabel = if (bHz >= 1000) String.format("%.1f кГц", bHz / 1000f) else "$bHz Гц"
                 LabeledSlider(
                     label = "Яркость тени",
                     value = bFrac,
                     range = 0f..1f,
                     valueText = bLabel,
-                    accent = AccentTime
+                    accent = AccentFuture
                 ) { u ->
                     val newHz = exp(bMin + u.coerceIn(0f, 1f) * (bMax - bMin)).toFloat()
-                    vm.updateDsp { it.copy(timeFabricBrightnessHz = newHz) }
+                    vm.updateDsp { it.copy(futureBrightnessHz = newHz) }
                 }
             }
         }
@@ -964,70 +953,16 @@ private fun ProScreenContent(
         }
     }
 
-    // Body Inversion (Gold)
-    val bodyPct = (dsp.bodyAmount * 100f).roundToInt()
-    val bodyStatus = when {
-        dsp.bodyMode == BodyMode.OFF -> "Выкл"
-        bodyPct == 0 -> "${dsp.bodyMode.label} 0%"
-        else -> "${dsp.bodyMode.label} $bodyPct%"
-    }
-    ModuleCard(
-        title = "Инверсия тела",
-        icon = Icons.Rounded.Grain,
-        accent = AccentBody,
-        isActive = bodyActive,
-        statusText = bodyStatus,
-        compactMode = compactMode,
-        onReset = if (dsp.bodyMode != BodyMode.OFF) {
-            { vm.updateDsp(forceUndo = true) { it.copy(bodyMode = BodyMode.OFF, bodyAmount = 0f, bodyResonance = 0.55f) } }
-        } else null
-    ) {
-        Text(
-            dsp.bodyMode.desc,
-            fontSize = 11.sp,
-            color = TextMuted,
-            lineHeight = 15.sp
-        )
-        Spacer(Modifier.height(6.dp))
-        Row(
-            Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            BodyMode.entries.forEach { mode ->
-                ModeChip(
-                    label = mode.label,
-                    selected = dsp.bodyMode == mode,
-                    accent = AccentBody
-                ) {
-                    vm.updateDsp(forceUndo = true) { d ->
-                        val nextAmt = if (mode != BodyMode.OFF && d.bodyAmount < 0.01f) 0.60f else d.bodyAmount
-                        d.copy(bodyMode = mode, bodyAmount = nextAmt)
-                    }
-                }
-            }
-        }
-        if (dsp.bodyMode != BodyMode.OFF) {
-            Spacer(Modifier.height(8.dp))
-            LabeledSlider(
-                label = "Сила",
-                value = dsp.bodyAmount,
-                range = 0f..1f,
-                valueText = "$bodyPct%",
-                accent = AccentBody
-            ) { v -> vm.updateDsp { it.copy(bodyAmount = v) } }
-            LabeledSlider(
-                label = "Резонанс",
-                value = dsp.bodyResonance,
-                range = 0f..1f,
-                valueText = "${(dsp.bodyResonance * 100f).roundToInt()}%",
-                accent = AccentBody
-            ) { v -> vm.updateDsp { it.copy(bodyResonance = v) } }
-        }
-    }
-
-    // 4. Transients / Beats — HPSS only (Orange)
+    // 4. Transients / Beats — 3-band multi-window HPSS (Orange)
+    var showHpssBands by remember { mutableStateOf(false) }
     val beatPct = (dsp.hpssAmount * 100f).roundToInt()
-    val beatStatus = if (beatPct == 0) "Выкл" else String.format("%+d%%", beatPct)
+    val hasBandOffsets = abs(dsp.hpssLow) > 0.005f || abs(dsp.hpssMid) > 0.005f || abs(dsp.hpssHigh) > 0.005f
+    val beatStatus = when {
+        !beatActive -> "Выкл"
+        hasBandOffsets && beatPct == 0 -> "Полосы"
+        hasBandOffsets -> "${String.format("%+d%%", beatPct)}*"
+        else -> String.format("%+d%%", beatPct)
+    }
     ModuleCard(
         title = "Удары / атаки (HPSS)",
         icon = Icons.Rounded.Bolt,
@@ -1036,12 +971,16 @@ private fun ProScreenContent(
         statusText = beatStatus,
         compactMode = compactMode,
         onReset = if (beatActive) {
-            { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } }
+            {
+                vm.updateDsp(forceUndo = true) {
+                    it.copy(hpssAmount = 0f, hpssLow = 0f, hpssMid = 0f, hpssHigh = 0f)
+                }
+            }
         } else null
     ) {
         EffectSlider(
             title = "Выраженность",
-            desc = "Спектральное разделение ударных и нот. Влево — мягче и тише удары, вправо — ярче и острее. На 0% отключено (~75 мс задержки).",
+            desc = "3-полосное спектральное разделение ударных (окна 165 / 112 / 69 мс). Влево — тише удары, вправо — ярче. На 0% отключено.",
             valueText = if (beatPct == 0) "0%" else String.format("%+d%%", beatPct),
             onValueClick = { onEditField("hpss") },
             value = dsp.hpssAmount,
@@ -1051,6 +990,65 @@ private fun ProScreenContent(
             onReset = { vm.updateDsp(forceUndo = true) { it.copy(hpssAmount = 0f) } },
             showReset = false
         )
+        if (dsp.engine != AudioEngineType.TAPE_SINC) {
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ModeChip(
+                    label = "До движка (точнее)",
+                    selected = dsp.hpssPreEngine,
+                    accent = AccentBeat
+                ) { vm.updateDsp(forceUndo = true) { it.copy(hpssPreEngine = true) } }
+                ModeChip(
+                    label = "После (быстрее отклик)",
+                    selected = !dsp.hpssPreEngine,
+                    accent = AccentBeat
+                ) { vm.updateDsp(forceUndo = true) { it.copy(hpssPreEngine = false) } }
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { showHpssBands = !showHpssBands }
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                if (showHpssBands) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                null,
+                tint = AccentBeat,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text("По типам (низ / середина / верх)", fontSize = 12.sp, color = AccentBeat, fontWeight = FontWeight.Medium)
+        }
+        if (showHpssBands) {
+            Spacer(Modifier.height(4.dp))
+            val lowPct = (dsp.hpssLow * 100f).roundToInt()
+            val midPct = (dsp.hpssMid * 100f).roundToInt()
+            val highPct = (dsp.hpssHigh * 100f).roundToInt()
+            LabeledSlider(
+                label = "Бочка / том (< 250 Гц)",
+                value = dsp.hpssLow,
+                range = -1f..1f,
+                valueText = if (lowPct == 0) "0%" else String.format("%+d%%", lowPct),
+                accent = AccentBeat
+            ) { v -> vm.updateDsp { it.copy(hpssLow = v) } }
+            LabeledSlider(
+                label = "Снейр / тело (250–2.8k)",
+                value = dsp.hpssMid,
+                range = -1f..1f,
+                valueText = if (midPct == 0) "0%" else String.format("%+d%%", midPct),
+                accent = AccentBeat
+            ) { v -> vm.updateDsp { it.copy(hpssMid = v) } }
+            LabeledSlider(
+                label = "Хэты / щелчки (> 2.8k)",
+                value = dsp.hpssHigh,
+                range = -1f..1f,
+                valueText = if (highPct == 0) "0%" else String.format("%+d%%", highPct),
+                accent = AccentBeat
+            ) { v -> vm.updateDsp { it.copy(hpssHigh = v) } }
+        }
     }
 
     // 5. Frequency Shift (Teal)
@@ -1950,11 +1948,12 @@ private fun ValuePill(text: String, accent: Color = Accent, onClick: () -> Unit)
 private fun ExportBottomSheet(
     track: TrackInfo,
     settings: ExportSettings,
+    isBypassed: Boolean,
     onUpdate: ((ExportSettings) -> ExportSettings) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
-    val notices = remember(track, settings) { QualityAnalyzer.analyze(track, settings) }
+    val notices = remember(track, settings, isBypassed) { QualityAnalyzer.analyze(track, settings, isBypassed) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = CardDark) {
         Column(
@@ -1984,7 +1983,7 @@ private fun ExportBottomSheet(
                 OptionRow(
                     "Битрейт",
                     listOf("128k", "192k", "256k", "320k"),
-                    listOf(128, 192, 256, 320).indexOf(settings.bitrateKbps).coerceAtLeast(2)
+                    listOf(128, 192, 256, 320).indexOf(settings.bitrateKbps).let { if (it >= 0) it else 2 }
                 ) { idx ->
                     val br = listOf(128, 192, 256, 320)[idx]
                     onUpdate { it.copy(bitrateKbps = br) }
@@ -2014,7 +2013,7 @@ private fun ExportBottomSheet(
             OptionRow(
                 "Потолок лимитера",
                 ceilOpts.map { it.second },
-                ceilOpts.indexOfFirst { it.first == settings.ceilingDb }.coerceAtLeast(1)
+                ceilOpts.indexOfFirst { abs(it.first - settings.ceilingDb) < 0.01f }.let { if (it >= 0) it else 1 }
             ) { idx ->
                 onUpdate { it.copy(ceilingDb = ceilOpts[idx].first) }
             }

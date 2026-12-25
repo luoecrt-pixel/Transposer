@@ -48,17 +48,18 @@ object NativeAudioBridge {
         bandMidSt: Float,
         bandHighSt: Float,
         hpssAmount: Float,
+        hpssLow: Float,
+        hpssMid: Float,
+        hpssHigh: Float,
+        hpssPreEngine: Boolean,
         curveDepth: Float,
         curveTopoMode: Boolean,
         curveTopoPhase: Float,
         curveTopoMobius: Boolean,
-        timeFabricMode: Int,
-        timeFabricAmount: Float,
-        timeFabricHorizonMs: Float,
-        timeFabricBrightnessHz: Float,
-        bodyMode: Int,
-        bodyAmount: Float,
-        bodyResonance: Float
+        futureMode: Int,
+        futureAmount: Float,
+        futureHorizonMs: Float,
+        futureBrightnessHz: Float
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)

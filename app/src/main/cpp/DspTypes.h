@@ -22,19 +22,11 @@ enum class PitchModMode : int {
     CURVE = 3
 };
 
-enum class TimeFabricMode : int {
+enum class FutureMode : int {
     OFF = 0,
     SHADOW = 1,
-    MEMORY = 2,
-    HOLE = 3,
-    WEAVE = 4
-};
-
-enum class BodyMode : int {
-    OFF = 0,
-    CLIMAX = 1,
-    CONTRAST = 2,
-    PAST = 3
+    BREATH = 2,
+    BOTH = 3
 };
 
 enum class DitherMode : int {
@@ -116,19 +108,18 @@ struct DspParams {
     float curveTopoPhase = 0.0f; // 0..1.0 cyclic rotation around log-frequency axis
     bool curveTopoMobius = false; // flip sign when crossing wrap boundary
 
-    // HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
-    float hpssAmount = 0.0f;
+    // Multi-window 3-band HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
+    float hpssAmount = 0.0f;      // master amount
+    float hpssLow = 0.0f;         // low band (<250 Hz, kick/tom) offset
+    float hpssMid = 0.0f;         // mid band (250..2800 Hz, snare/body) offset
+    float hpssHigh = 0.0f;        // high band (>2800 Hz, hats/clicks) offset
+    bool hpssPreEngine = true;    // true = run before pitch/tempo stretcher (R3/Signalsmith)
 
-    // Time Fabric (map-driven phrase shadow, self-similarity memory echo, causal sub-bass hole)
-    int timeFabricMode = 0;             // TimeFabricMode: 0=Off, 1=Shadow, 2=Memory, 3=Hole, 4=Weave
-    float timeFabricAmount = 0.0f;      // 0..1.0
-    float timeFabricHorizonMs = 400.0f; // 50..1500 ms
-    float timeFabricBrightnessHz = 2400.0f; // 300..12000 Hz shadow/memory lowpass cutoff
-
-    // Body Inversion (HPSS percussion excites modal resonator tuned to another section; energy-conserved)
-    int bodyMode = 0;                   // BodyMode: 0=Off, 1=Climax, 2=Contrast, 3=Past
-    float bodyAmount = 0.0f;            // 0..1.0
-    float bodyResonance = 0.55f;        // 0..1.0 (maps to modal Q / decay)
+    // Future reading (lookahead shadow / pre-breath)
+    int futureMode = 0;           // FutureMode: 0=Off, 1=Shadow, 2=Breath, 3=Both
+    float futureAmount = 0.0f;    // 0..1.0
+    float futureHorizonMs = 350.0f; // 50..1500 ms
+    float futureBrightnessHz = 2400.0f; // 300..12000 Hz shadow lowpass cutoff
 };
 
 struct AudioTrackInfo {

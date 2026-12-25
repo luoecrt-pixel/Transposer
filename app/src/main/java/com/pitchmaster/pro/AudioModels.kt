@@ -22,19 +22,11 @@ enum class PitchModMode(val id: Int, val label: String) {
     CURVE(3, "Кривая")
 }
 
-enum class TimeFabricMode(val id: Int, val label: String, val desc: String) {
-    OFF(0, "Выкл", "Работает по глобальной карте трека: тень к стыкам фраз, эхо памяти и редкие каузальные дыры."),
-    SHADOW(1, "Тень", "Мягкая тень будущих аккордов, усиливающаяся перед реальной сменой фразы по карте трека."),
-    MEMORY(2, "Память", "Плавный отзвук самого похожего прошлого момента по матрице самоподобия (без скраббинга)."),
-    HOLE(3, "Дыра", "Вырезает только суббас (< 120 Гц) за 120–180 мс строго перед редкими главными ударами (~1–2 на 30 с)."),
-    WEAVE(4, "Ткань", "Объединяет эхо памяти, тень к стыку фразы и редкие каузальные дыры под одним законом.")
-}
-
-enum class BodyMode(val id: Int, val label: String, val desc: String) {
-    OFF(0, "Выкл", "Сухая гармоника нетронута; удары из HPSS раскачивают резонанс другой секции с сохранением энергии."),
-    CLIMAX(1, "Кульминация", "Удары звучат через устойчивый гармонический профиль кульминации трека (на самой кульминации — через контраст)."),
-    CONTRAST(2, "Контраст", "Для каждой секции тело настроено на наиболее гармонически далёкую секцию того же трека."),
-    PAST(3, "Прошлое", "Прошлая секция становится резонирующим телом для ударов текущего момента.")
+enum class FutureMode(val id: Int, val label: String, val desc: String) {
+    OFF(0, "Выкл", "Подсматривает вперёд по треку, чтобы притягивать будущие аккорды или вдыхать перед ударом."),
+    SHADOW(1, "Тень", "В настоящее просачивается мягкая размытая тень ещё не прозвучавших нот."),
+    BREATH(2, "Вдох", "Перед сильным ударом трек на мгновение проваливается по громкости — как вдох."),
+    BOTH(3, "Оба", "Тень будущих аккордов и вдох перед резкими ударами одновременно.")
 }
 
 enum class CurveFilterType(val id: Int, val label: String, val shortLabel: String) {
@@ -262,17 +254,17 @@ data class DspState(
     val curveTopoPhase: Float = 0f,
     val curveTopoMobius: Boolean = false,
     val topoCurve: List<Float> = defaultTopoCurve(),
-    // HPSS percussive / beat balance (-1f..+1f; 0 = bypassed)
+    // Multi-window 3-band HPSS percussive / beat balance (-1f..+1f; 0 = bypassed)
     val hpssAmount: Float = 0f,
-    // Time Fabric
-    val timeFabricMode: TimeFabricMode = TimeFabricMode.OFF,
-    val timeFabricAmount: Float = 0f,
-    val timeFabricHorizonMs: Float = 400f,
-    val timeFabricBrightnessHz: Float = 2400f,
-    // Body Inversion
-    val bodyMode: BodyMode = BodyMode.OFF,
-    val bodyAmount: Float = 0f,
-    val bodyResonance: Float = 0.55f
+    val hpssLow: Float = 0f,
+    val hpssMid: Float = 0f,
+    val hpssHigh: Float = 0f,
+    val hpssPreEngine: Boolean = true,
+    // Future reading
+    val futureMode: FutureMode = FutureMode.OFF,
+    val futureAmount: Float = 0f,
+    val futureHorizonMs: Float = 350f,
+    val futureBrightnessHz: Float = 2400f
 )
 
 data class UserPreset(
@@ -308,8 +300,13 @@ fun resolveExportSampleRate(format: ExportFormat, targetOrSourceSr: Int): Int {
 }
 
 object QualityAnalyzer {
-    fun analyze(source: TrackInfo, settings: ExportSettings): List<QualityNotice> {
+    fun analyze(source: TrackInfo, settings: ExportSettings, isBypassed: Boolean = false): List<QualityNotice> {
         val list = mutableListOf<QualityNotice>()
+        if (isBypassed) {
+            list.add(
+                QualityNotice(WarningLevel.WARN, "Включён режим «Оригинал» — файл сохранится без обработки.")
+            )
+        }
         val fmt = settings.format
         val rawSr = if (settings.targetSampleRate > 0) settings.targetSampleRate else source.sampleRate
         val effSr = resolveExportSampleRate(fmt, rawSr)

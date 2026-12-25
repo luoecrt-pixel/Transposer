@@ -56,7 +56,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     @Volatile private var recordStopping = false
-    private val undoStack = ArrayDeque<DspState>()
+    @Volatile private var exportCancelRequested = false
+    private val maxLinkedPitchSt = (12.0 * ln(3.0) / ln(2.0)).toFloat()
+    private data class UndoEntry(val slot: Int, val dsp: DspState)
+    private val undoStack = ArrayDeque<UndoEntry>()
     private var lastUndoPushMs = 0L
     private val slots = arrayOf<DspState?>(null, null)
     private fun liveTempFile(): File = File(getApplication<Application>().cacheDir, "live_rec.wav")
@@ -130,6 +133,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             var rawFile: File? = null
             var decodedWav: File? = null
+            var nativeAttempted = false
             try {
                 ctx.cacheDir.listFiles()?.forEach { f ->
                     if (f.name.startsWith("src_input.") || f.name == "src_decoded.wav") {
@@ -160,6 +164,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     overrideLossy = info.isLossy
                 }
 
+                nativeAttempted = true
                 val err = NativeAudioBridge.nativeLoadFile(
                     loadFile.absolutePath, loadExt, overrideCodec, overrideLossy
                 )
@@ -199,7 +204,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             } catch (e: Exception) {
-                _ui.update { it.copy(isLoading = false, statusMessage = "Ошибка загрузки: ${e.message}") }
+                _ui.update {
+                    if (nativeAttempted) {
+                        it.copy(
+                            track = TrackInfo(),
+                            waveform = emptyList(),
+                            isLoading = false,
+                            isPlaying = false,
+                            positionFrame = 0L,
+                            loopEnabled = false,
+                            loopStartFrac = 0f,
+                            loopEndFrac = 1f,
+                            statusMessage = "Ошибка загрузки: ${e.message}"
+                        )
+                    } else {
+                        it.copy(isLoading = false, statusMessage = "Ошибка загрузки: ${e.message}")
+                    }
+                }
             } finally {
                 rawFile?.delete()
                 decodedWav?.delete()
@@ -221,17 +242,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(positionFrame = frame) }
     }
 
+    private fun minLoopFrac(): Float {
+        val t = _ui.value.track
+        val total = t.totalFrames.coerceAtLeast(1)
+        val sr = t.sampleRate.coerceAtLeast(8000)
+        return (0.5f * sr / total.toFloat()).coerceIn(0.001f, 0.25f)
+    }
+
     fun setLoopA() {
         val total = _ui.value.track.totalFrames.coerceAtLeast(1)
-        val frac = (_ui.value.positionFrame.toFloat() / total).coerceIn(0f, 0.98f)
-        val end = _ui.value.loopEndFrac.coerceAtLeast(frac + 0.02f).coerceAtMost(1f)
+        val minF = minLoopFrac()
+        val frac = (_ui.value.positionFrame.toFloat() / total).coerceIn(0f, 1f - minF)
+        val end = _ui.value.loopEndFrac.coerceAtLeast(frac + minF).coerceAtMost(1f)
         updateLoop(_ui.value.loopEnabled, frac, end)
     }
 
     fun setLoopB() {
         val total = _ui.value.track.totalFrames.coerceAtLeast(1)
-        val frac = (_ui.value.positionFrame.toFloat() / total).coerceIn(0.02f, 1f)
-        val start = _ui.value.loopStartFrac.coerceAtMost(frac - 0.02f).coerceAtLeast(0f)
+        val minF = minLoopFrac()
+        val frac = (_ui.value.positionFrame.toFloat() / total).coerceIn(minF, 1f)
+        val start = _ui.value.loopStartFrac.coerceAtMost(frac - minF).coerceAtLeast(0f)
         updateLoop(true, start, frac)
     }
 
@@ -247,13 +277,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setPitch(semitones: Float) {
-        val clamped = semitones.coerceIn(-24f, 24f)
         updateDsp { d ->
             if (d.linkPitchTempo) {
+                val clamped = semitones.coerceIn(-24f, maxLinkedPitchSt)
                 val tempo = (2.0.pow(clamped / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
                 d.copy(pitchSemitones = clamped, tempoPercent = tempo)
             } else {
-                d.copy(pitchSemitones = clamped)
+                d.copy(pitchSemitones = semitones.coerceIn(-24f, 24f))
             }
         }
     }
@@ -273,8 +303,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleLink(linked: Boolean) {
         updateDsp(forceUndo = true) { d ->
             if (linked) {
-                val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
-                d.copy(linkPitchTempo = true, tempoPercent = tempo)
+                val pitch = d.pitchSemitones.coerceIn(-24f, maxLinkedPitchSt)
+                val tempo = (2.0.pow(pitch / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
+                d.copy(linkPitchTempo = true, pitchSemitones = pitch, tempoPercent = tempo)
             } else {
                 d.copy(
                     linkPitchTempo = false,
@@ -288,8 +319,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updateDsp(forceUndo = true) { d ->
             when {
                 eng == AudioEngineType.TAPE_SINC -> {
-                    val tempo = (2.0.pow(d.pitchSemitones / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
-                    d.copy(engine = eng, linkPitchTempo = true, tempoPercent = tempo)
+                    val pitch = d.pitchSemitones.coerceIn(-24f, maxLinkedPitchSt)
+                    val tempo = (2.0.pow(pitch / 12.0) * 100.0).toFloat().coerceIn(25f, 300f)
+                    d.copy(engine = eng, linkPitchTempo = true, pitchSemitones = pitch, tempoPercent = tempo)
                 }
                 d.engine == AudioEngineType.TAPE_SINC -> {
                     d.copy(engine = eng, linkPitchTempo = false)
@@ -299,35 +331,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun recordUndo(prev: DspState, force: Boolean = false) {
+    private fun recordUndo(prev: DspState, force: Boolean = false, slot: Int = _ui.value.activeSlot) {
         val now = SystemClock.elapsedRealtime()
+        val entry = UndoEntry(slot, prev)
         if (force || now - lastUndoPushMs > 650L) {
-            if (undoStack.lastOrNull() != prev) {
+            if (undoStack.lastOrNull() != entry) {
                 if (undoStack.size >= 25) undoStack.removeFirst()
-                undoStack.addLast(prev)
+                undoStack.addLast(entry)
             }
         }
         lastUndoPushMs = if (force) 0L else now
     }
 
     fun updateDsp(forceUndo: Boolean = false, transform: (DspState) -> DspState) {
-        val cur = _ui.value.dsp
+        val state = _ui.value
+        val cur = state.dsp
         val next = transform(cur)
         if (next == cur) return
-        // Do not pollute undo history when only toggling bypass (Оригинал)
         if (cur.copy(bypass = next.bypass) != next) {
-            recordUndo(cur, force = forceUndo)
+            recordUndo(cur, force = forceUndo, slot = state.activeSlot)
         }
+        slots[state.activeSlot] = next
         _ui.update { it.copy(dsp = next, canUndo = undoStack.isNotEmpty()) }
         pushDsp(next)
     }
 
     fun undo() {
         if (undoStack.isEmpty()) return
-        val prev = undoStack.removeLast()
-        val restored = prev.copy(bypass = _ui.value.dsp.bypass)
+        val state = _ui.value
+        val entry = undoStack.removeLast()
+        val restored = entry.dsp.copy(bypass = state.dsp.bypass)
         lastUndoPushMs = 0L
-        _ui.update { it.copy(dsp = restored, canUndo = undoStack.isNotEmpty()) }
+        if (entry.slot == state.activeSlot) {
+            slots[entry.slot] = restored
+            _ui.update { it.copy(dsp = restored, canUndo = undoStack.isNotEmpty()) }
+        } else {
+            slots[state.activeSlot] = state.dsp
+            slots[entry.slot] = restored
+            _ui.update { it.copy(dsp = restored, activeSlot = entry.slot, canUndo = undoStack.isNotEmpty()) }
+        }
         pushDsp(restored)
     }
 
@@ -335,7 +377,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _ui.value.dsp
         val fresh = DspState(bypass = false)
         if (cur == fresh) return
-        recordUndo(cur, force = true)
+        val slot = _ui.value.activeSlot
+        recordUndo(cur, force = true, slot = slot)
+        slots[slot] = fresh
         _ui.update { it.copy(dsp = fresh, canUndo = undoStack.isNotEmpty()) }
         pushDsp(fresh)
     }
@@ -349,7 +393,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val firstInitB = (target == 1 && slots[1] == null)
         val loaded = (slots[target] ?: cur).copy(bypass = cur.bypass)
         slots[target] = loaded
-        recordUndo(cur, force = true)
+        recordUndo(cur, force = true, slot = state.activeSlot)
         _ui.update {
             it.copy(
                 dsp = loaded,
@@ -529,8 +573,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun suggestedExportFileName(): String {
         val base = _ui.value.track.fileName.substringBeforeLast('.').ifEmpty { "output" }
-        val p = String.format("%+.2f", _ui.value.dsp.pitchSemitones)
         val ext = _ui.value.exportSettings.format.ext
+        if (_ui.value.dsp.bypass) return "${base}_orig.$ext"
+        val p = String.format("%+.2f", _ui.value.dsp.pitchSemitones)
         return "${base}_${p}st.$ext"
     }
 
@@ -540,6 +585,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val track = _ui.value.track
         if (!track.isLoaded || _ui.value.isExporting || _ui.value.isLiveRecording || recordStopping) return
 
+        exportCancelRequested = false
         _ui.update { it.copy(isExporting = true, exportProgress = 0f, statusMessage = null) }
 
         val poller = viewModelScope.launch {
@@ -570,6 +616,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     5
                 )
                 if (err.isNotEmpty()) error(err)
+                if (exportCancelRequested) error("Отменено")
 
                 val finalFile = if (isCompressed) {
                     _ui.update { it.copy(exportProgress = 0.90f) }
@@ -578,11 +625,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     AndroidCodecHelper.encodeWav16ToCompressed(
                         nativeFile, encoded, cfg.format, effectiveSr, cfg.bitrateKbps
                     )
+                    if (exportCancelRequested) error("Отменено")
                     encoded
                 } else nativeFile
 
                 ctx.contentResolver.openOutputStream(destUri)?.use { out ->
-                    finalFile.inputStream().use { inp -> inp.copyTo(out) }
+                    finalFile.inputStream().use { inp ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            if (exportCancelRequested) error("Отменено")
+                            val r = inp.read(buf)
+                            if (r <= 0) break
+                            out.write(buf, 0, r)
+                        }
+                    }
                 } ?: error("Не удалось сохранить файл")
 
                 withContext(Dispatchers.Main) {
@@ -601,6 +657,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelExport() {
+        exportCancelRequested = true
         NativeAudioBridge.nativeCancelExport()
     }
 
@@ -629,17 +686,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             bandMidSt = d.bandMidSt,
             bandHighSt = d.bandHighSt,
             hpssAmount = d.hpssAmount,
+            hpssLow = d.hpssLow,
+            hpssMid = d.hpssMid,
+            hpssHigh = d.hpssHigh,
+            hpssPreEngine = d.hpssPreEngine,
             curveDepth = d.curveDepth,
             curveTopoMode = d.curveTopoMode,
             curveTopoPhase = d.curveTopoPhase,
             curveTopoMobius = d.curveTopoMobius,
-            timeFabricMode = d.timeFabricMode.id,
-            timeFabricAmount = d.timeFabricAmount,
-            timeFabricHorizonMs = d.timeFabricHorizonMs,
-            timeFabricBrightnessHz = d.timeFabricBrightnessHz,
-            bodyMode = d.bodyMode.id,
-            bodyAmount = d.bodyAmount,
-            bodyResonance = d.bodyResonance
+            futureMode = d.futureMode.id,
+            futureAmount = d.futureAmount,
+            futureHorizonMs = d.futureHorizonMs,
+            futureBrightnessHz = d.futureBrightnessHz
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -685,6 +743,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 put("bandMidSt", s.bandMidSt.toDouble())
                 put("bandHighSt", s.bandHighSt.toDouble())
                 put("hpssAmount", s.hpssAmount.toDouble())
+                put("hpssLow", s.hpssLow.toDouble())
+                put("hpssMid", s.hpssMid.toDouble())
+                put("hpssHigh", s.hpssHigh.toDouble())
+                put("hpssPreEngine", s.hpssPreEngine)
                 put("curveDepth", s.curveDepth.toDouble())
                 put("curveTopoMode", s.curveTopoMode)
                 put("curveTopoPhase", s.curveTopoPhase.toDouble())
@@ -694,13 +756,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     s.topoCurve.forEach { tArr.put(it.toDouble()) }
                     put("topoCurve", tArr)
                 }
-                put("timeFabricMode", s.timeFabricMode.id)
-                put("timeFabricAmount", s.timeFabricAmount.toDouble())
-                put("timeFabricHorizonMs", s.timeFabricHorizonMs.toDouble())
-                put("timeFabricBrightnessHz", s.timeFabricBrightnessHz.toDouble())
-                put("bodyMode", s.bodyMode.id)
-                put("bodyAmount", s.bodyAmount.toDouble())
-                put("bodyResonance", s.bodyResonance.toDouble())
+                put("futureMode", s.futureMode.id)
+                put("futureAmount", s.futureAmount.toDouble())
+                put("futureHorizonMs", s.futureHorizonMs.toDouble())
+                put("futureBrightnessHz", s.futureBrightnessHz.toDouble())
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -782,28 +841,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     o.optInt("transientMode", 0) == 3 -> o.optDouble("transientAmount", 0.0).toFloat()
                                     else -> 0f
                                 }.coerceIn(-1f, 1f),
-                                timeFabricMode = if (o.has("timeFabricMode")) {
-                                    TimeFabricMode.entries.firstOrNull { it.id == o.optInt("timeFabricMode", 0) } ?: TimeFabricMode.OFF
+                                hpssLow = o.optDouble("hpssLow", 0.0).toFloat().coerceIn(-1f, 1f),
+                                hpssMid = o.optDouble("hpssMid", 0.0).toFloat().coerceIn(-1f, 1f),
+                                hpssHigh = o.optDouble("hpssHigh", 0.0).toFloat().coerceIn(-1f, 1f),
+                                hpssPreEngine = o.optBoolean("hpssPreEngine", true),
+                                futureMode = if (o.has("futureMode")) {
+                                    FutureMode.entries.firstOrNull { it.id == o.optInt("futureMode", 0) } ?: FutureMode.OFF
                                 } else {
-                                    when (o.optInt("futureMode", 0)) {
-                                        1 -> TimeFabricMode.SHADOW
-                                        2 -> TimeFabricMode.HOLE
-                                        3 -> TimeFabricMode.WEAVE
-                                        else -> TimeFabricMode.OFF
+                                    when (o.optInt("timeFabricMode", 0)) {
+                                        1 -> FutureMode.SHADOW
+                                        3 -> FutureMode.BREATH
+                                        4 -> FutureMode.BOTH
+                                        else -> FutureMode.OFF
                                     }
                                 },
-                                timeFabricAmount = o.optDouble(
-                                    if (o.has("timeFabricAmount")) "timeFabricAmount" else "futureAmount", 0.0
+                                futureAmount = o.optDouble(
+                                    if (o.has("futureAmount")) "futureAmount" else "timeFabricAmount", 0.0
                                 ).toFloat().coerceIn(0f, 1f),
-                                timeFabricHorizonMs = o.optDouble(
-                                    if (o.has("timeFabricHorizonMs")) "timeFabricHorizonMs" else "futureHorizonMs", 400.0
+                                futureHorizonMs = o.optDouble(
+                                    if (o.has("futureHorizonMs")) "futureHorizonMs" else "timeFabricHorizonMs", 350.0
                                 ).toFloat().coerceIn(50f, 1500f),
-                                timeFabricBrightnessHz = o.optDouble(
-                                    if (o.has("timeFabricBrightnessHz")) "timeFabricBrightnessHz" else "futureBrightnessHz", 2400.0
-                                ).toFloat().coerceIn(300f, 12000f),
-                                bodyMode = BodyMode.entries.firstOrNull { it.id == o.optInt("bodyMode", 0) } ?: BodyMode.OFF,
-                                bodyAmount = o.optDouble("bodyAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                bodyResonance = o.optDouble("bodyResonance", 0.55).toFloat().coerceIn(0f, 1f)
+                                futureBrightnessHz = o.optDouble(
+                                    if (o.has("futureBrightnessHz")) "futureBrightnessHz" else "timeFabricBrightnessHz", 2400.0
+                                ).toFloat().coerceIn(300f, 12000f)
                             )
                         )
                     )

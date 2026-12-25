@@ -40,7 +40,7 @@ private:
     std::vector<float> inL_[3], inR_[3], outL_[3], outR_[3];
 };
 
-class AudioEngine : public oboe::AudioStreamDataCallback {
+class AudioEngine : public oboe::AudioStreamDataCallback, public oboe::AudioStreamErrorCallback {
 public:
     AudioEngine();
     ~AudioEngine() override;
@@ -92,6 +92,8 @@ public:
         int32_t numFrames
     ) override;
 
+    void onErrorAfterClose(oboe::AudioStream* oboeStream, oboe::Result error) override;
+
 private:
     using RB = RubberBand::RubberBandStretcher;
     using SS = signalsmith::stretch::SignalsmithStretch<float>;
@@ -107,14 +109,16 @@ private:
     static bool isMultibandActive(const DspParams& p);
     static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve, const TopoCurveArray& topo);
     static bool isHpssActive(const DspParams& p);
-    static bool isTimeFabricActive(const DspParams& p);
-    static bool isBodyActive(const DspParams& p);
+    static bool isFutureActive(const DspParams& p);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
+    static void applyRubberBandFormants(RB& rb, const DspParams& p, double pitchScale);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
     static std::unique_ptr<SS> createSignalsmith(int sampleRate, const DspParams& p);
 
+    std::mutex streamMutex_;
     std::shared_ptr<oboe::AudioStream> stream_;
+    std::atomic<bool> closing_{false};
     AudioBufferStereo master_;
     AudioBufferStereo preview_; // <= 48 kHz copy for real-time playback when master_ > 48 kHz
     AudioTrackInfo trackInfo_;
@@ -146,13 +150,11 @@ private:
     bool mbWasActive_ = false;
     std::unique_ptr<SpectralPitchWarper> warper_;
     bool warperWasActive_ = false;
-    TrackMap trackMap_;
-    std::unique_ptr<TimeFabric> timeFabric_;
-    bool timeFabricWasActive_ = false;
+    std::unique_ptr<FutureReader> future_;
+    bool futureWasActive_ = false;
     std::unique_ptr<HpssSeparator> hpss_;
     bool hpssWasActive_ = false;
-    std::unique_ptr<BodyInverter> body_;
-    bool bodyWasActive_ = false;
+    bool lastHpssPre_ = true;
     SpectrumAnalyzer spectrum_;
     bool mainEngineWasNeutral_ = true;
 
@@ -170,11 +172,12 @@ private:
     float smoothedFreqShift_ = 0.0f;
     float smoothedDriftDepth_ = 0.0f;
     float smoothedHpss_ = 0.0f;
+    float smoothedHpssLow_ = 0.0f;
+    float smoothedHpssMid_ = 0.0f;
+    float smoothedHpssHigh_ = 0.0f;
     float smoothedCurveDepth_ = 1.0f;
-    float smoothedTimeAmt_ = 0.0f;
-    float smoothedTimeBright_ = 2400.0f;
-    float smoothedBodyAmt_ = 0.0f;
-    float smoothedBodyRes_ = 0.55f;
+    float smoothedFutureAmt_ = 0.0f;
+    float smoothedFutureBright_ = 2400.0f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;
@@ -191,10 +194,12 @@ private:
     FdnReverb reverb_;
     OrganicPitchDrift drift_;
     PeakLimiter limiter_;
+    ContinuousSincResampler tapeSinc_;
 
     std::atomic<bool> playing_{false};
     std::atomic<double> readPos_{0.0};
     double ssFracAccum_ = 0.0;
+    int32_t tailFramesRemaining_ = -1;
 
     std::atomic<bool> loopEnabled_{false};
     std::atomic<int64_t> loopStart_{0};
@@ -214,5 +219,5 @@ private:
     std::atomic<bool> exporting_{false};
 
     // Pre-allocated scratch buffers for real-time callback (no resize on audio thread)
-    std::vector<float> inL_, inR_, outL_, outR_, percL_, percR_;
+    std::vector<float> inL_, inR_, outL_, outR_;
 };
