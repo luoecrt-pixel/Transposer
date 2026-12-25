@@ -1274,7 +1274,10 @@ public:
         bool loop, int64_t loopS, int64_t loopE,
         float* outL, float* outR, int32_t numFrames,
         int mode, float amount, float horizonSec, float listeningTempo,
-        float brightnessHz = 2400.0f
+        float brightnessHz = 2400.0f,
+        const AudioBufferStereo* stem = nullptr,
+        float stemPrimaryGain = 1.0f,
+        float stemResidualGain = 1.0f
     ) {
         const float amt = std::clamp(amount, 0.0f, 1.0f);
         if (mode == static_cast<int>(FutureMode::OFF) || amt <= 1e-4f || numFrames <= 0 || src.empty()) {
@@ -1292,6 +1295,12 @@ public:
         const int64_t loopLen = std::max<int64_t>(1, effLoopE - loopS);
         const float* srcL = src.left.data();
         const float* srcR = src.right.data();
+        const bool mixStem = (stem != nullptr && stem->frames() == total &&
+                              (std::abs(stemPrimaryGain - 1.0f) > 1e-4f || std::abs(stemResidualGain - 1.0f) > 1e-4f));
+        const float* stL = mixStem ? stem->left.data() : nullptr;
+        const float* stR = mixStem ? stem->right.data() : nullptr;
+        const float gR = stemResidualGain;
+        const float gDiff = stemPrimaryGain - stemResidualGain;
 
         static constexpr float kTapU[kShadowTaps] = {
             0.067f, 0.113f, 0.171f, 0.239f, 0.317f, 0.409f,
@@ -1311,14 +1320,20 @@ public:
         double pos = startPos;
         double rate = rate0;
 
-        auto sampleLin = [&](const float* buf, double p) -> float {
+        auto readAt = [&](const float* buf, const float* sbuf, int64_t idx) -> float {
+            float v = buf[static_cast<size_t>(idx)];
+            return mixStem ? (v * gR + sbuf[static_cast<size_t>(idx)] * gDiff) : v;
+        };
+        auto sampleLin = [&](const float* buf, const float* sbuf, double p) -> float {
             if (loop) {
                 while (p >= static_cast<double>(effLoopE)) p -= static_cast<double>(loopLen);
             }
             if (p < 0.0 || p >= static_cast<double>(total - 1)) return 0.0f;
             int64_t i0 = static_cast<int64_t>(p);
             float f = static_cast<float>(p - static_cast<double>(i0));
-            return buf[static_cast<size_t>(i0)] + (buf[static_cast<size_t>(i0 + 1)] - buf[static_cast<size_t>(i0)]) * f;
+            float v0 = readAt(buf, sbuf, i0);
+            float v1 = readAt(buf, sbuf, i0 + 1);
+            return v0 + (v1 - v0) * f;
         };
 
         float targetBreath = 1.0f;
@@ -1340,7 +1355,7 @@ public:
                 int64_t fi = static_cast<int64_t>(fp);
                 if (loop && fi >= effLoopE) fi = loopS + ((fi - loopS) % loopLen);
                 if (fi >= 0 && fi < total) {
-                    float m = std::max(std::abs(srcL[static_cast<size_t>(fi)]), std::abs(srcR[static_cast<size_t>(fi)]));
+                    float m = std::max(std::abs(readAt(srcL, stL, fi)), std::abs(readAt(srcR, stR, fi)));
                     float w = 0.30f + 0.70f * (1.0f - u);
                     futWeighted = std::max(futWeighted, m * w);
                 }
@@ -1377,8 +1392,8 @@ public:
                     double off = std::max(1.0, static_cast<double>(kTapU[t]) * hFrames);
                     double offR = off * ((t & 1) ? 1.031 : 0.969);
                     float w = (t & 1) ? -kTapW[t] : kTapW[t];
-                    sumL += sampleLin(srcL, pos + off) * w;
-                    sumR += sampleLin(srcR, pos + offR) * w;
+                    sumL += sampleLin(srcL, stL, pos + off) * w;
+                    sumR += sampleLin(srcR, stR, pos + offR) * w;
                 }
                 lpStateL_ += (sumL - lpStateL_) * lpCoeff_;
                 lpStateR_ += (sumR - lpStateR_) * lpCoeff_;

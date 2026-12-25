@@ -61,11 +61,19 @@ object AndroidCodecHelper {
             }
             isLossy = !mime.contains("flac") && !mime.contains("raw") && !mime.contains("alac")
 
-            // Request float PCM when supported to preserve headroom
+            // Request float PCM when supported; fall back to 16-bit PCM on strict vendor decoders
             inputFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_FLOAT)
-            val dec = MediaCodec.createDecoderByType(mime)
+            var dec = MediaCodec.createDecoderByType(mime)
             codec = dec
-            dec.configure(inputFormat, null, null, 0)
+            try {
+                dec.configure(inputFormat, null, null, 0)
+            } catch (_: Exception) {
+                runCatching { dec.release() }
+                inputFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                dec = MediaCodec.createDecoderByType(mime)
+                codec = dec
+                dec.configure(inputFormat, null, null, 0)
+            }
             dec.start()
             codecStarted = true
 
@@ -187,7 +195,8 @@ object AndroidCodecHelper {
         outFile: File,
         format: ExportFormat,
         sampleRate: Int,
-        bitrateKbps: Int
+        bitrateKbps: Int,
+        isCancelled: () -> Boolean = { false }
     ) {
         val isOpus = (format == ExportFormat.OGG_OPUS)
         if (isOpus && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -214,6 +223,7 @@ object AndroidCodecHelper {
         var muxer: MediaMuxer? = null
         var muxerStarted = false
         var fis: FileInputStream? = null
+        var success = false
 
         try {
             val enc = MediaCodec.createEncoderByType(mime)
@@ -240,8 +250,10 @@ object AndroidCodecHelper {
             var sawInputEos = false
             var sawOutputEos = false
             var totalFramesFed = 0L
+            var lastPtsUs = -1L
 
             while (!sawOutputEos) {
+                if (isCancelled()) error("Отменено")
                 if (!sawInputEos) {
                     val inIdx = enc.dequeueInputBuffer(10000)
                     if (inIdx >= 0) {
@@ -273,6 +285,11 @@ object AndroidCodecHelper {
                     outIdx >= 0 -> {
                         val outBuf = enc.getOutputBuffer(outIdx)!!
                         if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0 && muxerStarted) {
+                            if (info.presentationTimeUs < lastPtsUs) {
+                                info.presentationTimeUs = lastPtsUs
+                            } else {
+                                lastPtsUs = info.presentationTimeUs
+                            }
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
                             mx.writeSampleData(muxerTrack, outBuf, info)
@@ -284,12 +301,15 @@ object AndroidCodecHelper {
                     }
                 }
             }
+            if (isCancelled()) error("Отменено")
+            success = true
         } finally {
             runCatching { fis?.close() }
             if (codecStarted) runCatching { codec?.stop() }
             runCatching { codec?.release() }
             if (muxerStarted) runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
+            if (!success) runCatching { outFile.delete() }
         }
     }
 }

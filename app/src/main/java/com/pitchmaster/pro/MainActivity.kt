@@ -71,6 +71,7 @@ private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
 private val AccentGreen = Color(0xFF34D399)  // Emerald: Output & export
 private val AccentWarn = Color(0xFFFBBF24)   // Amber: Warnings & bypass
 private val AccentRed = Color(0xFFEF4444)    // Red: Recording
+private val AccentAi = Color(0xFFEAB308)     // Gold: AI Stem Separation
 private val TextMuted = Color(0xFF94A3B8)
 
 class MainActivity : ComponentActivity() {
@@ -117,6 +118,10 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
         uri?.let { vm.loadUri(it) }
     }
 
+    val modelLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { vm.importMdxModel(it) }
+    }
+
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
@@ -151,14 +156,14 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                     IconButton(onClick = { showSavePresetDialog = true }) {
                         Icon(Icons.Rounded.BookmarkAdd, contentDescription = "Запомнить пресет", tint = TextMuted)
                     }
-                    val canOpen = !ui.isExporting && !ui.isLoading && !ui.isLiveRecording
+                    val canOpen = !ui.isExporting && !ui.isLoading && !ui.isLiveRecording && !ui.isSeparating
                     IconButton(
                         enabled = canOpen,
                         onClick = { openLauncher.launch(arrayOf("audio/*")) }
                     ) {
                         Icon(Icons.Rounded.FolderOpen, contentDescription = "Открыть", tint = if (canOpen) Accent else TextMuted)
                     }
-                    val canExport = ui.track.isLoaded && !ui.isExporting && !ui.isLiveRecording
+                    val canExport = ui.track.isLoaded && !ui.isExporting && !ui.isLiveRecording && !ui.isSeparating
                     IconButton(
                         enabled = canExport,
                         onClick = { showExportSheet = true }
@@ -356,6 +361,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
             }
 
             ProScreenContent(
+                ui = ui,
                 dsp = ui.dsp,
                 spectrum = ui.spectrum,
                 vm = vm,
@@ -364,7 +370,8 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
                 selectedCurveNode = selectedCurveNode,
                 onSelectCurveNode = { selectedCurveNode = it },
                 onToggleExpert = { showExpert = !showExpert },
-                onEditField = { editField = it }
+                onEditField = { editField = it },
+                onImportModel = { modelLauncher.launch(arrayOf("*/*")) }
             )
 
             if (ui.isExporting) {
@@ -514,6 +521,7 @@ fun PitchMasterScreen(vm: MainViewModel = viewModel()) {
 
 @Composable
 private fun ProScreenContent(
+    ui: UiState,
     dsp: DspState,
     spectrum: List<Float>,
     vm: MainViewModel,
@@ -522,7 +530,8 @@ private fun ProScreenContent(
     selectedCurveNode: Int,
     onSelectCurveNode: (Int) -> Unit,
     onToggleExpert: () -> Unit,
-    onEditField: (String) -> Unit
+    onEditField: (String) -> Unit,
+    onImportModel: () -> Unit
 ) {
     val pitchActive = abs(dsp.pitchSemitones) > 0.005f || abs(dsp.tempoPercent - 100f) > 0.05f
     val engineShort = when (dsp.engine) {
@@ -950,6 +959,193 @@ private fun ProScreenContent(
                 }
             }
             PitchModMode.OFF -> Unit
+        }
+    }
+
+    // AI Stem Separation (MDX-Net ONNX, Gold)
+    val selectedModel = ui.mdxModels.firstOrNull { it.path == ui.selectedMdxModelPath }
+    val aiActive = ui.hasStem || ui.isSeparating
+    val aiStatus = when {
+        ui.isSeparating -> "${(ui.separationProgress * 100f).roundToInt()}%"
+        ui.hasStem -> "${(dsp.stemPrimaryGain * 100f).roundToInt()}% / ${(dsp.stemResidualGain * 100f).roundToInt()}%"
+        ui.mdxModels.isEmpty() -> "Нет моделей"
+        else -> "Готов"
+    }
+    ModuleCard(
+        title = "ИИ-разделение (MDX-Net)",
+        icon = Icons.Rounded.AutoAwesome,
+        accent = AccentAi,
+        isActive = aiActive,
+        statusText = aiStatus,
+        compactMode = compactMode,
+        onReset = if (ui.hasStem && !ui.isSeparating) {
+            { vm.updateDsp(forceUndo = true) { it.copy(stemPrimaryGain = 1f, stemResidualGain = 1f) } }
+        } else null
+    ) {
+        Text(
+            "Локальные модели UVR MDX-Net (.onnx): ударные, вокал, бас, де-реверб. Хранятся в памяти телефона, вне APK.",
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ui.mdxModels.forEach { m ->
+                val shortName = m.fileName.removeSuffix(".onnx")
+                ModeChip(
+                    label = shortName,
+                    selected = m.path == ui.selectedMdxModelPath,
+                    accent = AccentAi
+                ) { vm.selectMdxModel(m.path) }
+            }
+            SmallChip("+ Модель (.onnx)", selected = false, accent = AccentAi) {
+                onImportModel()
+            }
+        }
+        if (selectedModel != null) {
+            Spacer(Modifier.height(6.dp))
+            val mb = selectedModel.sizeBytes / (1024f * 1024f)
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    String.format("%.1f МБ • %d×%d", mb, selectedModel.dimF, selectedModel.dimT),
+                    fontSize = 11.sp,
+                    color = TextMuted
+                )
+                Text(
+                    "Удалить",
+                    fontSize = 11.sp,
+                    color = AccentWarn,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = !ui.isSeparating) { vm.deleteMdxModel(selectedModel.path) }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("n_fft:", fontSize = 11.sp, color = TextMuted)
+                MdxSeparator.SUPPORTED_N_FFT.forEach { nf ->
+                    if (nf / 2 + 1 >= selectedModel.dimF) {
+                        SmallChip(
+                            label = "$nf",
+                            selected = selectedModel.nFft == nf,
+                            accent = AccentAi
+                        ) { vm.updateSelectedMdxNFft(nf) }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (ui.isSeparating) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Разделение... ${(ui.separationProgress * 100f).roundToInt()}%",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AccentAi
+                    )
+                    Text(
+                        "Отменить",
+                        fontSize = 11.5.sp,
+                        color = AccentWarn,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { vm.cancelSeparation() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                LinearProgressIndicator(
+                    progress = { ui.separationProgress },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentAi
+                )
+            } else {
+                val canRun = ui.track.isLoaded && !ui.isExporting && !ui.isLoading && !ui.isLiveRecording
+                Button(
+                    onClick = { vm.startSeparation() },
+                    enabled = canRun,
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentAi, contentColor = BgDark)
+                ) {
+                    Text(if (ui.hasStem) "Разделить заново" else "Разделить трек", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        if (ui.hasStem && !ui.isSeparating) {
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Готово: ${ui.stemModelName ?: "стем"}",
+                    fontSize = 11.5.sp,
+                    color = AccentAi,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "Очистить",
+                    fontSize = 11.sp,
+                    color = TextMuted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { vm.clearStem() }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                val isBoth = dsp.stemPrimaryGain > 0.99f && dsp.stemResidualGain > 0.99f
+                val isNoStem = dsp.stemPrimaryGain < 0.01f && dsp.stemResidualGain > 0.99f
+                val isOnlyStem = dsp.stemPrimaryGain > 0.99f && dsp.stemResidualGain < 0.01f
+                ModeChip("Оба", isBoth, AccentAi) {
+                    vm.updateDsp(forceUndo = true) { it.copy(stemPrimaryGain = 1f, stemResidualGain = 1f) }
+                }
+                ModeChip("Убрать стем", isNoStem, AccentAi) {
+                    vm.updateDsp(forceUndo = true) { it.copy(stemPrimaryGain = 0f, stemResidualGain = 1f) }
+                }
+                ModeChip("Только стем", isOnlyStem, AccentAi) {
+                    vm.updateDsp(forceUndo = true) { it.copy(stemPrimaryGain = 1f, stemResidualGain = 0f) }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            LabeledSlider(
+                label = "Стем (выход)",
+                value = dsp.stemPrimaryGain,
+                range = 0f..1f,
+                valueText = "${(dsp.stemPrimaryGain * 100f).roundToInt()}%",
+                accent = AccentAi
+            ) { v -> vm.updateDsp { it.copy(stemPrimaryGain = v) } }
+            LabeledSlider(
+                label = "Остальное",
+                value = dsp.stemResidualGain,
+                range = 0f..1f,
+                valueText = "${(dsp.stemResidualGain * 100f).roundToInt()}%",
+                accent = AccentAi
+            ) { v -> vm.updateDsp { it.copy(stemResidualGain = v) } }
         }
     }
 

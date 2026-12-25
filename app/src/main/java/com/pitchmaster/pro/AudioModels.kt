@@ -264,7 +264,10 @@ data class DspState(
     val futureMode: FutureMode = FutureMode.OFF,
     val futureAmount: Float = 0f,
     val futureHorizonMs: Float = 350f,
-    val futureBrightnessHz: Float = 2400f
+    val futureBrightnessHz: Float = 2400f,
+    // AI stem mix (MDX-Net)
+    val stemPrimaryGain: Float = 1f,
+    val stemResidualGain: Float = 1f
 )
 
 data class UserPreset(

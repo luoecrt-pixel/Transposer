@@ -59,7 +59,9 @@ object NativeAudioBridge {
         futureMode: Int,
         futureAmount: Float,
         futureHorizonMs: Float,
-        futureBrightnessHz: Float
+        futureBrightnessHz: Float,
+        stemPrimaryGain: Float,
+        stemResidualGain: Float
     )
 
     external fun nativeUpdatePitchCurve(packed: FloatArray)
@@ -84,4 +86,13 @@ object NativeAudioBridge {
 
     external fun nativeGetExportProgress(): Float
     external fun nativeCancelExport()
+
+    external fun nativeExportForSeparation(wavPath: String): String
+    external fun nativeLoadStem(wavPath: String): String
+    external fun nativeClearStem()
+    external fun nativeHasStem(): Boolean
+    external fun nativeMdxStftPrepare(nFft: Int, hopLength: Int, dimF: Int, dimT: Int): Int
+    external fun nativeMdxStftForward(inL: FloatArray, inR: FloatArray, outTensor: FloatArray): Boolean
+    external fun nativeMdxStftInverse(inTensor: FloatArray, outL: FloatArray, outR: FloatArray, compensate: Float): Boolean
+    external fun nativeMdxStftRelease()
 }

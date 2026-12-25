@@ -71,6 +71,12 @@ public:
     void updateTopoCurve(const TopoCurveArray& values);
     void getSpectrum(float* outBands) const { spectrum_.readBands(outBands); }
 
+    // AI stem separation helpers (MDX-Net runs in Kotlin via ONNX Runtime)
+    bool exportMasterForSeparation(const std::string& wavPath, int targetSr, std::string& outError);
+    bool loadStemFromWav(const std::string& wavPath, std::string& outError);
+    void clearStem();
+    bool hasStem() const { return hasStem_.load(); }
+
     // Real-time lossless 32-bit float WAV recording (lock-free from audio thread)
     bool startLiveRecord(const std::string& wavPath, std::string& outError);
     void stopLiveRecord();
@@ -121,6 +127,9 @@ private:
     std::atomic<bool> closing_{false};
     AudioBufferStereo master_;
     AudioBufferStereo preview_; // <= 48 kHz copy for real-time playback when master_ > 48 kHz
+    AudioBufferStereo stemPrimaryMaster_;
+    AudioBufferStereo stemPrimaryPreview_;
+    std::atomic<bool> hasStem_{false};
     AudioTrackInfo trackInfo_;
     std::atomic<int> masterSampleRate_{0};
     std::atomic<int64_t> totalFrames_{0};
@@ -178,6 +187,8 @@ private:
     float smoothedCurveDepth_ = 1.0f;
     float smoothedFutureAmt_ = 0.0f;
     float smoothedFutureBright_ = 2400.0f;
+    float smoothedStemPrimary_ = 1.0f;
+    float smoothedStemResidual_ = 1.0f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;

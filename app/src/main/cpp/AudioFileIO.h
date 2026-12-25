@@ -20,7 +20,9 @@ namespace AudioFileIO {
         int bitsPerSample, // 16, 24, 32
         bool isFloat,
         DitherMode dither,
-        std::string& outError
+        std::string& outError,
+        std::atomic<float>* progress = nullptr,
+        const std::atomic<bool>* cancel = nullptr
     );
 
     bool writeFlacFile(
@@ -31,6 +33,7 @@ namespace AudioFileIO {
         int compressionLevel,
         DitherMode dither,
         std::atomic<float>& progress,
-        std::string& outError
+        std::string& outError,
+        const std::atomic<bool>* cancel = nullptr
     );
 } // namespace AudioFileIO

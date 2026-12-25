@@ -120,6 +120,10 @@ struct DspParams {
     float futureAmount = 0.0f;    // 0..1.0
     float futureHorizonMs = 350.0f; // 50..1500 ms
     float futureBrightnessHz = 2400.0f; // 300..12000 Hz shadow lowpass cutoff
+
+    // AI stem mix (MDX-Net primary stem + residual = src - stem; 1.0/1.0 = bit-exact bypass)
+    float stemPrimaryGain = 1.0f;  // 0..1.0
+    float stemResidualGain = 1.0f; // 0..1.0
 };
 
 struct AudioTrackInfo {

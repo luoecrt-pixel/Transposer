@@ -184,7 +184,9 @@ bool writeWavFile(
     int bitsPerSample,
     bool isFloat,
     DitherMode dither,
-    std::string& outError
+    std::string& outError,
+    std::atomic<float>* progress,
+    const std::atomic<bool>* cancel
 ) {
     const uint16_t channels = 2;
     const uint16_t formatTag = isFloat ? 3 : 1;
@@ -232,19 +234,25 @@ bool writeWavFile(
     DitherGenerator ditherR(0x5E6F7A8Bu);
     constexpr int64_t kChunk = 4096;
 
+    bool cancelled = false;
+    const float invFrames = 1.0f / static_cast<float>(std::max<int64_t>(1, frames));
+
     if (isFloat) {
         std::vector<float> out(static_cast<size_t>(kChunk * 2));
         for (int64_t i = 0; i < frames; i += kChunk) {
+            if (cancel && cancel->load()) { cancelled = true; break; }
             int64_t count = std::min(kChunk, frames - i);
             for (int64_t k = 0; k < count; ++k) {
                 out[static_cast<size_t>(k * 2)] = buffer.left[static_cast<size_t>(i + k)];
                 out[static_cast<size_t>(k * 2 + 1)] = buffer.right[static_cast<size_t>(i + k)];
             }
             std::fwrite(out.data(), sizeof(float), static_cast<size_t>(count * 2), f);
+            if (progress) progress->store(0.80f + 0.19f * (static_cast<float>(i + count) * invFrames));
         }
     } else if (bitsPerSample == 24) {
         std::vector<uint8_t> out(static_cast<size_t>(kChunk * 6));
         for (int64_t i = 0; i < frames; i += kChunk) {
+            if (cancel && cancel->load()) { cancelled = true; break; }
             int64_t count = std::min(kChunk, frames - i);
             for (int64_t k = 0; k < count; ++k) {
                 int32_t l = ditherL.quantize(buffer.left[static_cast<size_t>(i + k)], 24, dither);
@@ -258,10 +266,12 @@ bool writeWavFile(
                 out[o + 5] = static_cast<uint8_t>((r >> 16) & 0xFF);
             }
             std::fwrite(out.data(), 1, static_cast<size_t>(count * 6), f);
+            if (progress) progress->store(0.80f + 0.19f * (static_cast<float>(i + count) * invFrames));
         }
     } else {
         std::vector<int16_t> out(static_cast<size_t>(kChunk * 2));
         for (int64_t i = 0; i < frames; i += kChunk) {
+            if (cancel && cancel->load()) { cancelled = true; break; }
             int64_t count = std::min(kChunk, frames - i);
             for (int64_t k = 0; k < count; ++k) {
                 out[static_cast<size_t>(k * 2)] = static_cast<int16_t>(
@@ -270,14 +280,15 @@ bool writeWavFile(
                     ditherR.quantize(buffer.right[static_cast<size_t>(i + k)], 16, dither));
             }
             std::fwrite(out.data(), sizeof(int16_t), static_cast<size_t>(count * 2), f);
+            if (progress) progress->store(0.80f + 0.19f * (static_cast<float>(i + count) * invFrames));
         }
     }
 
-    const bool writeOk = (std::ferror(f) == 0);
+    const bool writeOk = (!cancelled && std::ferror(f) == 0);
     std::fclose(f);
     if (!writeOk) {
         std::remove(path.c_str());
-        outError = "Ошибка записи WAV (возможно, недостаточно места)";
+        outError = cancelled ? "Отменено" : "Ошибка записи WAV (возможно, недостаточно места)";
         return false;
     }
     return true;
@@ -291,7 +302,8 @@ bool writeFlacFile(
     int compressionLevel,
     DitherMode dither,
     std::atomic<float>& progress,
-    std::string& outError
+    std::string& outError,
+    const std::atomic<bool>* cancel
 ) {
     FLAC__StreamEncoder* enc = FLAC__stream_encoder_new();
     if (!enc) {
@@ -318,8 +330,15 @@ bool writeFlacFile(
     constexpr int64_t kChunk = 4096;
     std::vector<FLAC__int32> pcm(static_cast<size_t>(kChunk * 2));
     bool ok = true;
+    bool cancelled = false;
 
     for (int64_t i = 0; i < frames; i += kChunk) {
+        if (cancel && cancel->load()) {
+            cancelled = true;
+            ok = false;
+            outError = "Отменено";
+            break;
+        }
         int64_t count = std::min(kChunk, frames - i);
         for (int64_t k = 0; k < count; ++k) {
             pcm[static_cast<size_t>(k * 2)] = ditherL.quantize(
@@ -337,6 +356,9 @@ bool writeFlacFile(
 
     FLAC__stream_encoder_finish(enc);
     FLAC__stream_encoder_delete(enc);
+    if (!ok || cancelled) {
+        std::remove(path.c_str());
+    }
     return ok;
 }
 

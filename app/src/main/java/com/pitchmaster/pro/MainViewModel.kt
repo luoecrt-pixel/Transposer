@@ -46,6 +46,12 @@ data class UiState(
     val exportSettings: ExportSettings = ExportSettings(),
     val isExporting: Boolean = false,
     val exportProgress: Float = 0f,
+    val mdxModels: List<MdxModelInfo> = emptyList(),
+    val selectedMdxModelPath: String? = null,
+    val isSeparating: Boolean = false,
+    val separationProgress: Float = 0f,
+    val hasStem: Boolean = false,
+    val stemModelName: String? = null,
     val statusMessage: String? = null
 )
 
@@ -57,6 +63,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile private var recordStopping = false
     @Volatile private var exportCancelRequested = false
+    @Volatile private var sepCancelRequested = false
     private val maxLinkedPitchSt = (12.0 * ln(3.0) / ln(2.0)).toFloat()
     private data class UndoEntry(val slot: Int, val dsp: DspState)
     private val undoStack = ArrayDeque<UndoEntry>()
@@ -67,6 +74,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         NativeAudioBridge.nativeInit()
         pushDsp(_ui.value.dsp)
+        refreshMdxModelsFromCache()
 
         viewModelScope.launch {
             while (isActive) {
@@ -114,7 +122,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadUri(uri: Uri) {
-        if (_ui.value.isExporting || _ui.value.isLoading || _ui.value.isLiveRecording || recordStopping) return
+        if (_ui.value.isExporting || _ui.value.isLoading || _ui.value.isLiveRecording || _ui.value.isSeparating || recordStopping) return
         val ctx = getApplication<Application>()
         val fileName = runCatching { queryDisplayName(uri) }.getOrNull() ?: "audio"
         val ext = fileName.substringAfterLast('.', "").lowercase()
@@ -191,6 +199,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     else -> ExportFormat.FLAC_16
                 }
 
+                val resetDsp = _ui.value.dsp.copy(stemPrimaryGain = 1f, stemResidualGain = 1f)
+                slots[_ui.value.activeSlot] = resetDsp
                 _ui.update {
                     it.copy(
                         track = track,
@@ -200,9 +210,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         loopEnabled = false,
                         loopStartFrac = 0f,
                         loopEndFrac = 1f,
+                        hasStem = false,
+                        stemModelName = null,
+                        dsp = resetDsp,
                         exportSettings = it.exportSettings.copy(format = defaultFmt, targetSampleRate = 0)
                     )
                 }
+                pushDsp(resetDsp)
             } catch (e: Exception) {
                 _ui.update {
                     if (nativeAttempted) {
@@ -215,6 +229,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             loopEnabled = false,
                             loopStartFrac = 0f,
                             loopEndFrac = 1f,
+                            hasStem = false,
+                            stemModelName = null,
                             statusMessage = "Ошибка загрузки: ${e.message}"
                         )
                     } else {
@@ -229,6 +245,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePlay() {
+        if (_ui.value.isSeparating) return
         val next = !_ui.value.isPlaying
         NativeAudioBridge.nativeSetPlaying(next)
         _ui.update { it.copy(isPlaying = next) }
@@ -486,7 +503,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleLiveRecord() {
         val state = _ui.value
-        if (!state.track.isLoaded || state.isExporting || state.isLoading || recordStopping) return
+        if (!state.track.isLoaded || state.isExporting || state.isLoading || state.isSeparating || recordStopping) return
         if (state.isLiveRecording) {
             recordStopping = true
             viewModelScope.launch(Dispatchers.IO) {
@@ -583,7 +600,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val ctx = getApplication<Application>()
         val cfg = _ui.value.exportSettings
         val track = _ui.value.track
-        if (!track.isLoaded || _ui.value.isExporting || _ui.value.isLiveRecording || recordStopping) return
+        if (!track.isLoaded || _ui.value.isExporting || _ui.value.isLiveRecording || _ui.value.isSeparating || recordStopping) return
 
         exportCancelRequested = false
         _ui.update { it.copy(isExporting = true, exportProgress = 0f, statusMessage = null) }
@@ -623,7 +640,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     val encoded = File(ctx.cacheDir, "export_tmp.${cfg.format.ext}")
                     tempEncodedOut = encoded
                     AndroidCodecHelper.encodeWav16ToCompressed(
-                        nativeFile, encoded, cfg.format, effectiveSr, cfg.bitrateKbps
+                        nativeFile, encoded, cfg.format, effectiveSr, cfg.bitrateKbps,
+                        isCancelled = { exportCancelRequested }
                     )
                     if (exportCancelRequested) error("Отменено")
                     encoded
@@ -659,6 +677,213 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelExport() {
         exportCancelRequested = true
         NativeAudioBridge.nativeCancelExport()
+    }
+
+    // ---- AI Stem Separation (MDX-Net ONNX) ----
+
+    private fun refreshMdxModelsFromCache() {
+        val ctx = getApplication<Application>()
+        val dir = MdxSeparator.modelsDir(ctx)
+        val raw = prefs.getString("mdx_models_v1", null)
+        val cached = mutableMapOf<String, MdxModelInfo>()
+        if (raw != null) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val fn = o.getString("fileName")
+                    cached[fn] = MdxModelInfo(
+                        fileName = fn,
+                        path = File(dir, fn).absolutePath,
+                        sizeBytes = o.optLong("sizeBytes", 0L),
+                        nFft = o.optInt("nFft", 7680),
+                        dimF = o.optInt("dimF", 3072),
+                        dimT = o.optInt("dimT", 256),
+                        compensate = o.optDouble("compensate", 1.035).toFloat()
+                    )
+                }
+            }
+        }
+        val existing = dir.listFiles { f -> f.isFile && f.name.endsWith(".onnx", ignoreCase = true) }
+            ?.sortedBy { it.name.lowercase() }
+            .orEmpty()
+        val list = existing.mapNotNull { f ->
+            val c = cached[f.name]
+            if (c != null && c.sizeBytes == f.length()) c else null
+        }
+        _ui.update {
+            it.copy(
+                mdxModels = list,
+                selectedMdxModelPath = it.selectedMdxModelPath?.takeIf { p -> list.any { m -> m.path == p } }
+                    ?: list.firstOrNull()?.path
+            )
+        }
+    }
+
+    private fun persistMdxModels(list: List<MdxModelInfo>) {
+        val arr = JSONArray()
+        list.forEach { m ->
+            arr.put(JSONObject().apply {
+                put("fileName", m.fileName)
+                put("sizeBytes", m.sizeBytes)
+                put("nFft", m.nFft)
+                put("dimF", m.dimF)
+                put("dimT", m.dimT)
+                put("compensate", m.compensate.toDouble())
+            })
+        }
+        prefs.edit().putString("mdx_models_v1", arr.toString()).apply()
+    }
+
+    fun importMdxModel(uri: Uri) {
+        if (_ui.value.isSeparating) return
+        val ctx = getApplication<Application>()
+        val rawName = runCatching { queryDisplayName(uri) }.getOrNull() ?: "model.onnx"
+        if (!rawName.endsWith(".onnx", ignoreCase = true)) {
+            _ui.update { it.copy(statusMessage = "Нужен файл формата .onnx (архитектура MDX-Net)") }
+            return
+        }
+        val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        _ui.update { it.copy(isLoading = true, statusMessage = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val dest = File(MdxSeparator.modelsDir(ctx), safeName)
+            val tmp = File(MdxSeparator.modelsDir(ctx), "$safeName.tmp")
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(tmp).use { out -> inp.copyTo(out, 65536) }
+                } ?: error("Не удалось прочитать файл модели")
+                if (dest.exists()) dest.delete()
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                val info = MdxSeparator.inspectModel(dest)
+                val updated = (_ui.value.mdxModels.filterNot { it.fileName == info.fileName } + info)
+                    .sortedBy { it.fileName.lowercase() }
+                persistMdxModels(updated)
+                withContext(Dispatchers.Main) {
+                    _ui.update {
+                        it.copy(
+                            isLoading = false,
+                            mdxModels = updated,
+                            selectedMdxModelPath = info.path,
+                            statusMessage = "Модель добавлена: ${info.fileName} (${info.dimF}×${info.dimT}, n_fft=${info.nFft})"
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                runCatching { tmp.delete() }
+                runCatching { dest.delete() }
+                withContext(Dispatchers.Main) {
+                    _ui.update { it.copy(isLoading = false, statusMessage = "Ошибка модели: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun selectMdxModel(path: String) {
+        if (_ui.value.isSeparating) return
+        _ui.update { it.copy(selectedMdxModelPath = path) }
+    }
+
+    fun updateSelectedMdxNFft(nFft: Int) {
+        if (_ui.value.isSeparating) return
+        val selPath = _ui.value.selectedMdxModelPath ?: return
+        val updated = _ui.value.mdxModels.map { m ->
+            if (m.path == selPath && nFft / 2 + 1 >= m.dimF) m.copy(nFft = nFft) else m
+        }
+        persistMdxModels(updated)
+        _ui.update { it.copy(mdxModels = updated) }
+    }
+
+    fun deleteMdxModel(path: String) {
+        if (_ui.value.isSeparating) return
+        val target = _ui.value.mdxModels.firstOrNull { it.path == path } ?: return
+        runCatching { File(target.path).delete() }
+        val updated = _ui.value.mdxModels.filterNot { it.path == path }
+        persistMdxModels(updated)
+        _ui.update {
+            it.copy(
+                mdxModels = updated,
+                selectedMdxModelPath = if (it.selectedMdxModelPath == path) updated.firstOrNull()?.path else it.selectedMdxModelPath,
+                statusMessage = "Модель удалена: ${target.fileName}"
+            )
+        }
+    }
+
+    fun startSeparation() {
+        val state = _ui.value
+        if (!state.track.isLoaded || state.isSeparating || state.isExporting || state.isLoading || state.isLiveRecording || recordStopping) return
+        val model = state.mdxModels.firstOrNull { it.path == state.selectedMdxModelPath } ?: run {
+            _ui.update { it.copy(statusMessage = "Сначала добавьте модель .onnx") }
+            return
+        }
+        val ctx = getApplication<Application>()
+        NativeAudioBridge.nativeSetPlaying(false)
+        sepCancelRequested = false
+        _ui.update { it.copy(isPlaying = false, isSeparating = true, separationProgress = 0f, statusMessage = null) }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val inWav = File(ctx.cacheDir, "mdx_in.wav")
+            val outWav = File(ctx.cacheDir, "mdx_out.wav")
+            try {
+                _ui.update { it.copy(separationProgress = 0.02f) }
+                val expErr = NativeAudioBridge.nativeExportForSeparation(inWav.absolutePath)
+                if (expErr.isNotEmpty()) error(expErr)
+                if (sepCancelRequested) error("Отменено")
+
+                MdxSeparator.separateWav(
+                    model = model,
+                    inWav = inWav,
+                    outWav = outWav,
+                    onProgress = { p -> _ui.update { it.copy(separationProgress = 0.04f + p * 0.90f) } },
+                    isCancelled = { sepCancelRequested }
+                )
+                if (sepCancelRequested) error("Отменено")
+
+                _ui.update { it.copy(separationProgress = 0.96f) }
+                val loadErr = NativeAudioBridge.nativeLoadStem(outWav.absolutePath)
+                if (loadErr.isNotEmpty()) error(loadErr)
+
+                withContext(Dispatchers.Main) {
+                    val curState = _ui.value
+                    val nextDsp = curState.dsp.copy(stemPrimaryGain = 0f, stemResidualGain = 1f)
+                    slots[curState.activeSlot] = nextDsp
+                    _ui.update {
+                        it.copy(
+                            isSeparating = false,
+                            separationProgress = 1f,
+                            hasStem = true,
+                            stemModelName = model.fileName.removeSuffix(".onnx"),
+                            dsp = nextDsp,
+                            statusMessage = "Разделено: ${model.fileName.removeSuffix(".onnx")}"
+                        )
+                    }
+                    pushDsp(nextDsp)
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _ui.update { it.copy(isSeparating = false, separationProgress = 0f, statusMessage = "Разделение: ${e.message}") }
+                }
+            } finally {
+                runCatching { inWav.delete() }
+                runCatching { outWav.delete() }
+            }
+        }
+    }
+
+    fun cancelSeparation() {
+        sepCancelRequested = true
+    }
+
+    fun clearStem() {
+        if (_ui.value.isSeparating) return
+        NativeAudioBridge.nativeClearStem()
+        val state = _ui.value
+        val nextDsp = state.dsp.copy(stemPrimaryGain = 1f, stemResidualGain = 1f)
+        slots[state.activeSlot] = nextDsp
+        _ui.update { it.copy(hasStem = false, stemModelName = null, dsp = nextDsp) }
+        pushDsp(nextDsp)
     }
 
     private fun pushDsp(d: DspState) {
@@ -697,7 +922,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             futureMode = d.futureMode.id,
             futureAmount = d.futureAmount,
             futureHorizonMs = d.futureHorizonMs,
-            futureBrightnessHz = d.futureBrightnessHz
+            futureBrightnessHz = d.futureBrightnessHz,
+            stemPrimaryGain = d.stemPrimaryGain,
+            stemResidualGain = d.stemResidualGain
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {

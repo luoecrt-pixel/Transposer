@@ -1,10 +1,14 @@
 #include <jni.h>
 #include "AudioEngine.h"
+#include "MdxStft.h"
+#include <mutex>
 #include <algorithm>
 #include <memory>
 #include <string>
 
 static std::unique_ptr<AudioEngine> gEngine;
+static std::mutex gMdxMutex;
+static MdxStft gMdxStft;
 
 static std::string jstrToStd(JNIEnv* env, jstring jstr) {
     if (!jstr) return "";
@@ -26,6 +30,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeInit(JNIEnv*, jobject) {
 JNIEXPORT void JNICALL
 Java_com_pitchmaster_pro_NativeAudioBridge_nativeRelease(JNIEnv*, jobject) {
     gEngine.reset();
+    std::lock_guard<std::mutex> lock(gMdxMutex);
+    gMdxStft.clear();
 }
 
 JNIEXPORT jstring JNICALL
@@ -119,7 +125,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jfloat hpssAmount, jfloat hpssLow, jfloat hpssMid, jfloat hpssHigh, jboolean hpssPreEngine,
     jfloat curveDepth,
     jboolean curveTopoMode, jfloat curveTopoPhase, jboolean curveTopoMobius,
-    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs, jfloat futureBrightnessHz
+    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs, jfloat futureBrightnessHz,
+    jfloat stemPrimaryGain, jfloat stemResidualGain
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -158,6 +165,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.futureAmount = std::clamp(static_cast<float>(futureAmount), 0.0f, 1.0f);
     p.futureHorizonMs = std::clamp(static_cast<float>(futureHorizonMs), 50.0f, 1500.0f);
     p.futureBrightnessHz = std::clamp(static_cast<float>(futureBrightnessHz), 300.0f, 12000.0f);
+    p.stemPrimaryGain = std::clamp(static_cast<float>(stemPrimaryGain), 0.0f, 1.0f);
+    p.stemResidualGain = std::clamp(static_cast<float>(stemResidualGain), 0.0f, 1.0f);
     gEngine->updateParams(p);
 }
 
@@ -266,6 +275,100 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeGetExportProgress(JNIEnv*, jobj
 JNIEXPORT void JNICALL
 Java_com_pitchmaster_pro_NativeAudioBridge_nativeCancelExport(JNIEnv*, jobject) {
     if (gEngine) gEngine->cancelExport();
+}
+
+
+JNIEXPORT jstring JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeExportForSeparation(
+    JNIEnv* env, jobject, jstring wavPath
+) {
+    if (!gEngine) return env->NewStringUTF("Движок не инициализирован");
+    std::string err;
+    bool ok = gEngine->exportMasterForSeparation(jstrToStd(env, wavPath), 44100, err);
+    return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeLoadStem(
+    JNIEnv* env, jobject, jstring wavPath
+) {
+    if (!gEngine) return env->NewStringUTF("Движок не инициализирован");
+    std::string err;
+    bool ok = gEngine->loadStemFromWav(jstrToStd(env, wavPath), err);
+    return env->NewStringUTF(ok ? "" : err.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeClearStem(JNIEnv*, jobject) {
+    if (gEngine) gEngine->clearStem();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeHasStem(JNIEnv*, jobject) {
+    return (gEngine && gEngine->hasStem()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeMdxStftPrepare(
+    JNIEnv*, jobject, jint nFft, jint hopLength, jint dimF, jint dimT
+) {
+    std::lock_guard<std::mutex> lock(gMdxMutex);
+    if (!gMdxStft.prepare(nFft, hopLength, dimF, dimT)) return -1;
+    return gMdxStft.chunkSize();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeMdxStftForward(
+    JNIEnv* env, jobject, jfloatArray inL, jfloatArray inR, jfloatArray outTensor
+) {
+    std::lock_guard<std::mutex> lock(gMdxMutex);
+    if (!gMdxStft.isPrepared() || !inL || !inR || !outTensor) return JNI_FALSE;
+    const jsize needSamples = static_cast<jsize>(gMdxStft.chunkSize());
+    const jsize needTensor = static_cast<jsize>(gMdxStft.tensorElements());
+    if (env->GetArrayLength(inL) < needSamples ||
+        env->GetArrayLength(inR) < needSamples ||
+        env->GetArrayLength(outTensor) < needTensor) {
+        return JNI_FALSE;
+    }
+    jfloat* pL = env->GetFloatArrayElements(inL, nullptr);
+    jfloat* pR = env->GetFloatArrayElements(inR, nullptr);
+    jfloat* pOut = env->GetFloatArrayElements(outTensor, nullptr);
+    bool ok = (pL && pR && pOut);
+    if (ok) gMdxStft.stft(pL, pR, pOut);
+    if (pL) env->ReleaseFloatArrayElements(inL, pL, JNI_ABORT);
+    if (pR) env->ReleaseFloatArrayElements(inR, pR, JNI_ABORT);
+    if (pOut) env->ReleaseFloatArrayElements(outTensor, pOut, 0);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeMdxStftInverse(
+    JNIEnv* env, jobject, jfloatArray inTensor, jfloatArray outL, jfloatArray outR, jfloat compensate
+) {
+    std::lock_guard<std::mutex> lock(gMdxMutex);
+    if (!gMdxStft.isPrepared() || !inTensor || !outL || !outR) return JNI_FALSE;
+    const jsize needSamples = static_cast<jsize>(gMdxStft.chunkSize());
+    const jsize needTensor = static_cast<jsize>(gMdxStft.tensorElements());
+    if (env->GetArrayLength(inTensor) < needTensor ||
+        env->GetArrayLength(outL) < needSamples ||
+        env->GetArrayLength(outR) < needSamples) {
+        return JNI_FALSE;
+    }
+    jfloat* pIn = env->GetFloatArrayElements(inTensor, nullptr);
+    jfloat* pL = env->GetFloatArrayElements(outL, nullptr);
+    jfloat* pR = env->GetFloatArrayElements(outR, nullptr);
+    bool ok = (pIn && pL && pR);
+    if (ok) gMdxStft.istft(pIn, pL, pR, static_cast<float>(compensate));
+    if (pIn) env->ReleaseFloatArrayElements(inTensor, pIn, JNI_ABORT);
+    if (pL) env->ReleaseFloatArrayElements(outL, pL, 0);
+    if (pR) env->ReleaseFloatArrayElements(outR, pR, 0);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_pitchmaster_pro_NativeAudioBridge_nativeMdxStftRelease(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gMdxMutex);
+    gMdxStft.clear();
 }
 
 } // extern "C"
