@@ -22,11 +22,19 @@ enum class PitchModMode : int {
     CURVE = 3
 };
 
-enum class FutureMode : int {
+enum class TimeFabricMode : int {
     OFF = 0,
     SHADOW = 1,
-    BREATH = 2,
-    BOTH = 3
+    MEMORY = 2,
+    HOLE = 3,
+    WEAVE = 4
+};
+
+enum class BodyMode : int {
+    OFF = 0,
+    CLIMAX = 1,
+    CONTRAST = 2,
+    PAST = 3
 };
 
 enum class DitherMode : int {
@@ -111,15 +119,16 @@ struct DspParams {
     // HPSS percussive / beat balance (-1.0..+1.0; 0 = bypassed)
     float hpssAmount = 0.0f;
 
-    // Future reading (lookahead shadow / pre-breath)
-    int futureMode = 0;           // FutureMode: 0=Off, 1=Shadow, 2=Breath, 3=Both
-    float futureAmount = 0.0f;    // 0..1.0
-    float futureHorizonMs = 350.0f; // 50..1500 ms
-    float futureBrightnessHz = 2400.0f; // 300..12000 Hz shadow lowpass cutoff
+    // Time Fabric (map-driven phrase shadow, self-similarity memory echo, causal sub-bass hole)
+    int timeFabricMode = 0;             // TimeFabricMode: 0=Off, 1=Shadow, 2=Memory, 3=Hole, 4=Weave
+    float timeFabricAmount = 0.0f;      // 0..1.0
+    float timeFabricHorizonMs = 400.0f; // 50..1500 ms
+    float timeFabricBrightnessHz = 2400.0f; // 300..12000 Hz shadow/memory lowpass cutoff
 
-    // Harmonic spectral gravity (crystallization toward 1..3 fundamental overtone series)
-    float gravityAmount = 0.0f;   // 0..1.0
-    int gravityRoots = 2;         // 1..3 fundamental tones
+    // Body Inversion (HPSS percussion excites modal resonator tuned to another section; energy-conserved)
+    int bodyMode = 0;                   // BodyMode: 0=Off, 1=Climax, 2=Contrast, 3=Past
+    float bodyAmount = 0.0f;            // 0..1.0
+    float bodyResonance = 0.55f;        // 0..1.0 (maps to modal Q / decay)
 };
 
 struct AudioTrackInfo {

@@ -118,8 +118,8 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     jfloat bandLowSt, jfloat bandMidSt, jfloat bandHighSt,
     jfloat hpssAmount, jfloat curveDepth,
     jboolean curveTopoMode, jfloat curveTopoPhase, jboolean curveTopoMobius,
-    jint futureMode, jfloat futureAmount, jfloat futureHorizonMs, jfloat futureBrightnessHz,
-    jfloat gravityAmount, jint gravityRoots
+    jint timeFabricMode, jfloat timeFabricAmount, jfloat timeFabricHorizonMs, jfloat timeFabricBrightnessHz,
+    jint bodyMode, jfloat bodyAmount, jfloat bodyResonance
 ) {
     if (!gEngine) return;
     DspParams p;
@@ -150,12 +150,13 @@ Java_com_pitchmaster_pro_NativeAudioBridge_nativeUpdateParams(
     p.curveTopoMode = curveTopoMode == JNI_TRUE;
     p.curveTopoPhase = std::clamp(static_cast<float>(curveTopoPhase), 0.0f, 1.0f);
     p.curveTopoMobius = curveTopoMobius == JNI_TRUE;
-    p.futureMode = std::clamp(static_cast<int>(futureMode), 0, 3);
-    p.futureAmount = std::clamp(static_cast<float>(futureAmount), 0.0f, 1.0f);
-    p.futureHorizonMs = std::clamp(static_cast<float>(futureHorizonMs), 50.0f, 1500.0f);
-    p.futureBrightnessHz = std::clamp(static_cast<float>(futureBrightnessHz), 300.0f, 12000.0f);
-    p.gravityAmount = std::clamp(static_cast<float>(gravityAmount), 0.0f, 1.0f);
-    p.gravityRoots = std::clamp(static_cast<int>(gravityRoots), 1, 3);
+    p.timeFabricMode = std::clamp(static_cast<int>(timeFabricMode), 0, 4);
+    p.timeFabricAmount = std::clamp(static_cast<float>(timeFabricAmount), 0.0f, 1.0f);
+    p.timeFabricHorizonMs = std::clamp(static_cast<float>(timeFabricHorizonMs), 50.0f, 1500.0f);
+    p.timeFabricBrightnessHz = std::clamp(static_cast<float>(timeFabricBrightnessHz), 300.0f, 12000.0f);
+    p.bodyMode = std::clamp(static_cast<int>(bodyMode), 0, 3);
+    p.bodyAmount = std::clamp(static_cast<float>(bodyAmount), 0.0f, 1.0f);
+    p.bodyResonance = std::clamp(static_cast<float>(bodyResonance), 0.0f, 1.0f);
     gEngine->updateParams(p);
 }
 

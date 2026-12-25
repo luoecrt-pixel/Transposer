@@ -64,8 +64,8 @@ private val BorderSubtle = Color(0xFF232E47)
 private val Accent = Color(0xFF38BDF8)       // Pitch / Tempo / primary
 private val AccentEngine = Color(0xFF818CF8) // Indigo: DSP engine & formants
 private val AccentMod = Color(0xFFA78BFA)    // Violet: Pitch modulation
-private val AccentFuture = Color(0xFF22D3EE)  // Cyan: Future reading
-private val AccentGravity = Color(0xFFEAB308) // Gold: Spectral gravity
+private val AccentTime = Color(0xFF22D3EE)    // Cyan: Time fabric
+private val AccentBody = Color(0xFFEAB308)    // Gold: Body inversion
 private val AccentBeat = Color(0xFFFB923C)    // Orange: Transients / beats
 private val AccentFreq = Color(0xFF2DD4BF)   // Teal: Frequency shift (Hz)
 private val AccentReverb = Color(0xFFF472B6) // Rose: Stereo reverb
@@ -531,9 +531,9 @@ private fun ProScreenContent(
         AudioEngineType.TAPE_SINC -> "Tape"
     }
     val engineActive = dsp.preserveFormants && dsp.engine != AudioEngineType.TAPE_SINC
-    val futureActive = dsp.futureMode != FutureMode.OFF && dsp.futureAmount > 0.005f
+    val timeActive = dsp.timeFabricMode != TimeFabricMode.OFF && dsp.timeFabricAmount > 0.005f
     val modActive = dsp.pitchModMode != PitchModMode.OFF
-    val gravityActive = dsp.gravityAmount > 0.005f
+    val bodyActive = dsp.bodyMode != BodyMode.OFF && dsp.bodyAmount > 0.005f
     val beatActive = abs(dsp.hpssAmount) > 0.005f
     val freqActive = abs(dsp.freqShiftHz) > 0.005f
     val reverbActive = dsp.reverbMix > 0.01f
@@ -710,26 +710,35 @@ private fun ProScreenContent(
         }
     }
 
-    // Future Reading (Cyan)
-    val futPct = (dsp.futureAmount * 100f).roundToInt()
-    val futStatus = when {
-        dsp.futureMode == FutureMode.OFF -> "Выкл"
-        futPct == 0 -> "${dsp.futureMode.label} 0%"
-        else -> "${dsp.futureMode.label} $futPct%"
+    // Time Fabric (Cyan)
+    val tfPct = (dsp.timeFabricAmount * 100f).roundToInt()
+    val tfStatus = when {
+        dsp.timeFabricMode == TimeFabricMode.OFF -> "Выкл"
+        tfPct == 0 -> "${dsp.timeFabricMode.label} 0%"
+        else -> "${dsp.timeFabricMode.label} $tfPct%"
     }
     ModuleCard(
-        title = "Чтение будущего",
+        title = "Ткань времени",
         icon = Icons.Rounded.FastForward,
-        accent = AccentFuture,
-        isActive = futureActive,
-        statusText = futStatus,
+        accent = AccentTime,
+        isActive = timeActive,
+        statusText = tfStatus,
         compactMode = compactMode,
-        onReset = if (dsp.futureMode != FutureMode.OFF) {
-            { vm.updateDsp(forceUndo = true) { it.copy(futureMode = FutureMode.OFF, futureAmount = 0f, futureHorizonMs = 350f, futureBrightnessHz = 2400f) } }
+        onReset = if (dsp.timeFabricMode != TimeFabricMode.OFF) {
+            {
+                vm.updateDsp(forceUndo = true) {
+                    it.copy(
+                        timeFabricMode = TimeFabricMode.OFF,
+                        timeFabricAmount = 0f,
+                        timeFabricHorizonMs = 400f,
+                        timeFabricBrightnessHz = 2400f
+                    )
+                }
+            }
         } else null
     ) {
         Text(
-            dsp.futureMode.desc,
+            dsp.timeFabricMode.desc,
             fontSize = 11.sp,
             color = TextMuted,
             lineHeight = 15.sp
@@ -739,50 +748,55 @@ private fun ProScreenContent(
             Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            FutureMode.entries.forEach { mode ->
+            TimeFabricMode.entries.forEach { mode ->
                 ModeChip(
                     label = mode.label,
-                    selected = dsp.futureMode == mode,
-                    accent = AccentFuture
+                    selected = dsp.timeFabricMode == mode,
+                    accent = AccentTime
                 ) {
                     vm.updateDsp(forceUndo = true) { d ->
-                        val nextAmt = if (mode != FutureMode.OFF && d.futureAmount < 0.01f) 0.55f else d.futureAmount
-                        d.copy(futureMode = mode, futureAmount = nextAmt)
+                        val nextAmt = if (mode != TimeFabricMode.OFF && d.timeFabricAmount < 0.01f) 0.60f else d.timeFabricAmount
+                        d.copy(timeFabricMode = mode, timeFabricAmount = nextAmt)
                     }
                 }
             }
         }
-        if (dsp.futureMode != FutureMode.OFF) {
+        if (dsp.timeFabricMode != TimeFabricMode.OFF) {
             Spacer(Modifier.height(8.dp))
             LabeledSlider(
                 label = "Сила",
-                value = dsp.futureAmount,
+                value = dsp.timeFabricAmount,
                 range = 0f..1f,
-                valueText = "$futPct%",
-                accent = AccentFuture
-            ) { v -> vm.updateDsp { it.copy(futureAmount = v) } }
-            LabeledSlider(
-                label = "Горизонт",
-                value = dsp.futureHorizonMs,
-                range = 50f..1500f,
-                valueText = "${dsp.futureHorizonMs.roundToInt()} мс",
-                accent = AccentFuture
-            ) { v -> vm.updateDsp { it.copy(futureHorizonMs = v) } }
-            if (dsp.futureMode == FutureMode.SHADOW || dsp.futureMode == FutureMode.BOTH) {
+                valueText = "$tfPct%",
+                accent = AccentTime
+            ) { v -> vm.updateDsp { it.copy(timeFabricAmount = v) } }
+            if (dsp.timeFabricMode == TimeFabricMode.SHADOW || dsp.timeFabricMode == TimeFabricMode.WEAVE) {
+                LabeledSlider(
+                    label = "Горизонт",
+                    value = dsp.timeFabricHorizonMs,
+                    range = 50f..1500f,
+                    valueText = "${dsp.timeFabricHorizonMs.roundToInt()} мс",
+                    accent = AccentTime
+                ) { v -> vm.updateDsp { it.copy(timeFabricHorizonMs = v) } }
+            }
+            if (dsp.timeFabricMode == TimeFabricMode.SHADOW ||
+                dsp.timeFabricMode == TimeFabricMode.MEMORY ||
+                dsp.timeFabricMode == TimeFabricMode.WEAVE
+            ) {
                 val bMin = ln(300.0)
                 val bMax = ln(12000.0)
-                val bFrac = ((ln(dsp.futureBrightnessHz.toDouble().coerceIn(300.0, 12000.0)) - bMin) / (bMax - bMin)).toFloat()
-                val bHz = dsp.futureBrightnessHz.roundToInt()
+                val bFrac = ((ln(dsp.timeFabricBrightnessHz.toDouble().coerceIn(300.0, 12000.0)) - bMin) / (bMax - bMin)).toFloat()
+                val bHz = dsp.timeFabricBrightnessHz.roundToInt()
                 val bLabel = if (bHz >= 1000) String.format("%.1f кГц", bHz / 1000f) else "$bHz Гц"
                 LabeledSlider(
                     label = "Яркость тени",
                     value = bFrac,
                     range = 0f..1f,
                     valueText = bLabel,
-                    accent = AccentFuture
+                    accent = AccentTime
                 ) { u ->
                     val newHz = exp(bMin + u.coerceIn(0f, 1f) * (bMax - bMin)).toFloat()
-                    vm.updateDsp { it.copy(futureBrightnessHz = newHz) }
+                    vm.updateDsp { it.copy(timeFabricBrightnessHz = newHz) }
                 }
             }
         }
@@ -950,39 +964,64 @@ private fun ProScreenContent(
         }
     }
 
-    // Harmonic Spectral Gravity (Gold)
-    val gravPct = (dsp.gravityAmount * 100f).roundToInt()
+    // Body Inversion (Gold)
+    val bodyPct = (dsp.bodyAmount * 100f).roundToInt()
+    val bodyStatus = when {
+        dsp.bodyMode == BodyMode.OFF -> "Выкл"
+        bodyPct == 0 -> "${dsp.bodyMode.label} 0%"
+        else -> "${dsp.bodyMode.label} $bodyPct%"
+    }
     ModuleCard(
-        title = "Спектральная гравитация",
+        title = "Инверсия тела",
         icon = Icons.Rounded.Grain,
-        accent = AccentGravity,
-        isActive = gravityActive,
-        statusText = if (gravityActive) "$gravPct% • ${dsp.gravityRoots} оп." else "Выкл",
+        accent = AccentBody,
+        isActive = bodyActive,
+        statusText = bodyStatus,
         compactMode = compactMode,
-        onReset = if (gravityActive) {
-            { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f, gravityRoots = 2) } }
+        onReset = if (dsp.bodyMode != BodyMode.OFF) {
+            { vm.updateDsp(forceUndo = true) { it.copy(bodyMode = BodyMode.OFF, bodyAmount = 0f, bodyResonance = 0.55f) } }
         } else null
     ) {
-        EffectSlider(
-            title = "Кристаллизация",
-            desc = "Тянет тональные пики к натуральным обертонам опорных тонов самого трека, оставляя шум и ударные в покое.",
-            valueText = "$gravPct%",
-            value = dsp.gravityAmount,
-            range = 0f..1f,
-            accent = AccentGravity,
-            onChange = { v -> vm.updateDsp { it.copy(gravityAmount = v) } },
-            onReset = { vm.updateDsp(forceUndo = true) { it.copy(gravityAmount = 0f) } },
-            showReset = false
+        Text(
+            dsp.bodyMode.desc,
+            fontSize = 11.sp,
+            color = TextMuted,
+            lineHeight = 15.sp
         )
-        if (gravityActive) {
+        Spacer(Modifier.height(6.dp))
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            BodyMode.entries.forEach { mode ->
+                ModeChip(
+                    label = mode.label,
+                    selected = dsp.bodyMode == mode,
+                    accent = AccentBody
+                ) {
+                    vm.updateDsp(forceUndo = true) { d ->
+                        val nextAmt = if (mode != BodyMode.OFF && d.bodyAmount < 0.01f) 0.60f else d.bodyAmount
+                        d.copy(bodyMode = mode, bodyAmount = nextAmt)
+                    }
+                }
+            }
+        }
+        if (dsp.bodyMode != BodyMode.OFF) {
+            Spacer(Modifier.height(8.dp))
             LabeledSlider(
-                label = "Опорные тоны",
-                value = dsp.gravityRoots.toFloat(),
-                range = 1f..3f,
-                valueText = "${dsp.gravityRoots}",
-                accent = AccentGravity,
-                steps = 1
-            ) { v -> vm.updateDsp { it.copy(gravityRoots = v.roundToInt().coerceIn(1, 3)) } }
+                label = "Сила",
+                value = dsp.bodyAmount,
+                range = 0f..1f,
+                valueText = "$bodyPct%",
+                accent = AccentBody
+            ) { v -> vm.updateDsp { it.copy(bodyAmount = v) } }
+            LabeledSlider(
+                label = "Резонанс",
+                value = dsp.bodyResonance,
+                range = 0f..1f,
+                valueText = "${(dsp.bodyResonance * 100f).roundToInt()}%",
+                accent = AccentBody
+            ) { v -> vm.updateDsp { it.copy(bodyResonance = v) } }
         }
     }
 

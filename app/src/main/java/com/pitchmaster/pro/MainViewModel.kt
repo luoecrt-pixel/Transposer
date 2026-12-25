@@ -633,12 +633,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             curveTopoMode = d.curveTopoMode,
             curveTopoPhase = d.curveTopoPhase,
             curveTopoMobius = d.curveTopoMobius,
-            futureMode = d.futureMode.id,
-            futureAmount = d.futureAmount,
-            futureHorizonMs = d.futureHorizonMs,
-            futureBrightnessHz = d.futureBrightnessHz,
-            gravityAmount = d.gravityAmount,
-            gravityRoots = d.gravityRoots
+            timeFabricMode = d.timeFabricMode.id,
+            timeFabricAmount = d.timeFabricAmount,
+            timeFabricHorizonMs = d.timeFabricHorizonMs,
+            timeFabricBrightnessHz = d.timeFabricBrightnessHz,
+            bodyMode = d.bodyMode.id,
+            bodyAmount = d.bodyAmount,
+            bodyResonance = d.bodyResonance
         )
         val packed = FloatArray(6 * 5)
         for (i in 0 until 6) {
@@ -693,12 +694,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     s.topoCurve.forEach { tArr.put(it.toDouble()) }
                     put("topoCurve", tArr)
                 }
-                put("futureMode", s.futureMode.id)
-                put("futureAmount", s.futureAmount.toDouble())
-                put("futureHorizonMs", s.futureHorizonMs.toDouble())
-                put("futureBrightnessHz", s.futureBrightnessHz.toDouble())
-                put("gravityAmount", s.gravityAmount.toDouble())
-                put("gravityRoots", s.gravityRoots)
+                put("timeFabricMode", s.timeFabricMode.id)
+                put("timeFabricAmount", s.timeFabricAmount.toDouble())
+                put("timeFabricHorizonMs", s.timeFabricHorizonMs.toDouble())
+                put("timeFabricBrightnessHz", s.timeFabricBrightnessHz.toDouble())
+                put("bodyMode", s.bodyMode.id)
+                put("bodyAmount", s.bodyAmount.toDouble())
+                put("bodyResonance", s.bodyResonance.toDouble())
                 val cArr = JSONArray()
                 s.curveNodes.forEach { n ->
                     cArr.put(JSONObject().apply {
@@ -780,14 +782,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                                     o.optInt("transientMode", 0) == 3 -> o.optDouble("transientAmount", 0.0).toFloat()
                                     else -> 0f
                                 }.coerceIn(-1f, 1f),
-                                futureMode = FutureMode.entries.firstOrNull {
-                                    it.id == o.optInt("futureMode", 0)
-                                } ?: FutureMode.OFF,
-                                futureAmount = o.optDouble("futureAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                futureHorizonMs = o.optDouble("futureHorizonMs", 350.0).toFloat().coerceIn(50f, 1500f),
-                                futureBrightnessHz = o.optDouble("futureBrightnessHz", 2400.0).toFloat().coerceIn(300f, 12000f),
-                                gravityAmount = o.optDouble("gravityAmount", 0.0).toFloat().coerceIn(0f, 1f),
-                                gravityRoots = if (o.has("gravityRoots")) o.optInt("gravityRoots", 2).coerceIn(1, 3) else 2
+                                timeFabricMode = if (o.has("timeFabricMode")) {
+                                    TimeFabricMode.entries.firstOrNull { it.id == o.optInt("timeFabricMode", 0) } ?: TimeFabricMode.OFF
+                                } else {
+                                    when (o.optInt("futureMode", 0)) {
+                                        1 -> TimeFabricMode.SHADOW
+                                        2 -> TimeFabricMode.HOLE
+                                        3 -> TimeFabricMode.WEAVE
+                                        else -> TimeFabricMode.OFF
+                                    }
+                                },
+                                timeFabricAmount = o.optDouble(
+                                    if (o.has("timeFabricAmount")) "timeFabricAmount" else "futureAmount", 0.0
+                                ).toFloat().coerceIn(0f, 1f),
+                                timeFabricHorizonMs = o.optDouble(
+                                    if (o.has("timeFabricHorizonMs")) "timeFabricHorizonMs" else "futureHorizonMs", 400.0
+                                ).toFloat().coerceIn(50f, 1500f),
+                                timeFabricBrightnessHz = o.optDouble(
+                                    if (o.has("timeFabricBrightnessHz")) "timeFabricBrightnessHz" else "futureBrightnessHz", 2400.0
+                                ).toFloat().coerceIn(300f, 12000f),
+                                bodyMode = BodyMode.entries.firstOrNull { it.id == o.optInt("bodyMode", 0) } ?: BodyMode.OFF,
+                                bodyAmount = o.optDouble("bodyAmount", 0.0).toFloat().coerceIn(0f, 1f),
+                                bodyResonance = o.optDouble("bodyResonance", 0.55).toFloat().coerceIn(0f, 1f)
                             )
                         )
                     )

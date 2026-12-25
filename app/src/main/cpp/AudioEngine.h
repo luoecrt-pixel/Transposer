@@ -107,8 +107,8 @@ private:
     static bool isMultibandActive(const DspParams& p);
     static bool isCurveModeActive(const DspParams& p, const PitchCurveArray& curve, const TopoCurveArray& topo);
     static bool isHpssActive(const DspParams& p);
-    static bool isFutureActive(const DspParams& p);
-    static bool isGravityActive(const DspParams& p);
+    static bool isTimeFabricActive(const DspParams& p);
+    static bool isBodyActive(const DspParams& p);
     static bool needsStructuralRebuild(const DspParams& a, const DspParams& b);
     static RB::Options buildRubberBandOptions(const DspParams& p, bool offline);
     static std::unique_ptr<RB> createRubberBand(int sampleRate, const DspParams& p);
@@ -146,12 +146,13 @@ private:
     bool mbWasActive_ = false;
     std::unique_ptr<SpectralPitchWarper> warper_;
     bool warperWasActive_ = false;
-    std::unique_ptr<FutureReader> future_;
-    bool futureWasActive_ = false;
-    std::unique_ptr<SpectralGravity> gravity_;
-    bool gravityWasActive_ = false;
+    TrackMap trackMap_;
+    std::unique_ptr<TimeFabric> timeFabric_;
+    bool timeFabricWasActive_ = false;
     std::unique_ptr<HpssSeparator> hpss_;
     bool hpssWasActive_ = false;
+    std::unique_ptr<BodyInverter> body_;
+    bool bodyWasActive_ = false;
     SpectrumAnalyzer spectrum_;
     bool mainEngineWasNeutral_ = true;
 
@@ -170,9 +171,10 @@ private:
     float smoothedDriftDepth_ = 0.0f;
     float smoothedHpss_ = 0.0f;
     float smoothedCurveDepth_ = 1.0f;
-    float smoothedFutureAmt_ = 0.0f;
-    float smoothedFutureBright_ = 2400.0f;
-    float smoothedGravityAmt_ = 0.0f;
+    float smoothedTimeAmt_ = 0.0f;
+    float smoothedTimeBright_ = 2400.0f;
+    float smoothedBodyAmt_ = 0.0f;
+    float smoothedBodyRes_ = 0.55f;
     float prevDriftSt_ = 0.0f;
     float lastAppliedPitch_ = 999.0f;
     float lastAppliedTempo_ = -1.0f;
@@ -212,5 +214,5 @@ private:
     std::atomic<bool> exporting_{false};
 
     // Pre-allocated scratch buffers for real-time callback (no resize on audio thread)
-    std::vector<float> inL_, inR_, outL_, outR_;
+    std::vector<float> inL_, inR_, outL_, outR_, percL_, percR_;
 };

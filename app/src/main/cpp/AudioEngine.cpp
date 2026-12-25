@@ -133,6 +133,8 @@ AudioEngine::AudioEngine() {
     inR_.resize(kScratchSize, 0.0f);
     outL_.resize(kScratchSize, 0.0f);
     outR_.resize(kScratchSize, 0.0f);
+    percL_.resize(kSubBlock, 0.0f);
+    percR_.resize(kSubBlock, 0.0f);
     drift_.reset();
     SincResampler::warmUpRealtimeTable();
 }
@@ -222,12 +224,12 @@ bool AudioEngine::isHpssActive(const DspParams& p) {
     return std::abs(p.hpssAmount) > 0.005f;
 }
 
-bool AudioEngine::isFutureActive(const DspParams& p) {
-    return p.futureMode != static_cast<int>(FutureMode::OFF) && p.futureAmount > 0.005f;
+bool AudioEngine::isTimeFabricActive(const DspParams& p) {
+    return p.timeFabricMode != static_cast<int>(TimeFabricMode::OFF) && p.timeFabricAmount > 0.005f;
 }
 
-bool AudioEngine::isGravityActive(const DspParams& p) {
-    return p.gravityAmount > 0.005f;
+bool AudioEngine::isBodyActive(const DspParams& p) {
+    return p.bodyMode != static_cast<int>(BodyMode::OFF) && p.bodyAmount > 0.005f;
 }
 
 bool AudioEngine::needsStructuralRebuild(const DspParams& a, const DspParams& b) {
@@ -329,6 +331,8 @@ bool AudioEngine::loadFile(
     rtSampleRate_.store(rtSr);
     rtTotalFrames_.store(rtTotal);
 
+    trackMap_.analyze(preview_.empty() ? master_ : preview_);
+
     readPos_.store(0.0);
     pendingSeek_.store(-1);
     pendingFadeIn_.store(true);
@@ -367,9 +371,10 @@ bool AudioEngine::loadFile(
         ? activeParams_.driftDepth : 0.0f;
     smoothedHpss_ = activeParams_.hpssAmount;
     smoothedCurveDepth_ = activeParams_.curveDepth;
-    smoothedFutureAmt_ = activeParams_.futureAmount;
-    smoothedFutureBright_ = activeParams_.futureBrightnessHz;
-    smoothedGravityAmt_ = activeParams_.gravityAmount;
+    smoothedTimeAmt_ = activeParams_.timeFabricAmount;
+    smoothedTimeBright_ = activeParams_.timeFabricBrightnessHz;
+    smoothedBodyAmt_ = activeParams_.bodyAmount;
+    smoothedBodyRes_ = activeParams_.bodyResonance;
     prevDriftSt_ = 0.0f;
     lastAppliedPitch_ = 999.0f;
     lastAppliedTempo_ = -1.0f;
@@ -400,17 +405,17 @@ bool AudioEngine::loadFile(
     lastWarperTopoMobius_ = activeParams_.curveTopoMobius;
     warperWasActive_ = false;
 
-    future_ = std::make_unique<FutureReader>();
-    future_->prepare(rtSr);
-    futureWasActive_ = false;
-
-    gravity_ = std::make_unique<SpectralGravity>();
-    gravity_->prepare(rtSr);
-    gravityWasActive_ = false;
+    timeFabric_ = std::make_unique<TimeFabric>();
+    timeFabric_->prepare(rtSr);
+    timeFabricWasActive_ = false;
 
     hpss_ = std::make_unique<HpssSeparator>();
     hpss_->prepare(rtSr);
     hpssWasActive_ = false;
+
+    body_ = std::make_unique<BodyInverter>();
+    body_->prepare(rtSr);
+    bodyWasActive_ = false;
 
     spectrum_.prepare(rtSr);
 
@@ -450,9 +455,9 @@ void AudioEngine::seekToFrame(int64_t frame) {
         if (ss_) ss_->reset();
         if (mb_) mb_->reset();
         if (warper_) warper_->reset();
-        if (future_) future_->reset();
-        if (gravity_) gravity_->reset();
+        if (timeFabric_) timeFabric_->reset();
         if (hpss_) hpss_->reset();
+        if (body_) body_->reset();
         spectrum_.reset();
         freqShifter_.reset();
         reverb_.reset();
@@ -736,21 +741,21 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         triggerFadeIn(sr);
     }
 
-    const bool futureNowActive = !activeParams_.bypass && isFutureActive(activeParams_);
-    if (futureNowActive != futureWasActive_) {
-        if (future_) future_->reset();
-        futureWasActive_ = futureNowActive;
+    const bool timeNowActive = !activeParams_.bypass && isTimeFabricActive(activeParams_);
+    if (timeNowActive != timeFabricWasActive_) {
+        if (timeFabric_) timeFabric_->reset();
+        timeFabricWasActive_ = timeNowActive;
         triggerFadeIn(sr);
     }
 
-    const bool gravityNowActive = !activeParams_.bypass && isGravityActive(activeParams_);
-    if (gravityNowActive != gravityWasActive_) {
-        if (gravity_) gravity_->reset();
-        gravityWasActive_ = gravityNowActive;
+    const bool bodyNowActive = !activeParams_.bypass && isBodyActive(activeParams_);
+    if (bodyNowActive != bodyWasActive_) {
+        if (body_) body_->reset();
+        bodyWasActive_ = bodyNowActive;
         triggerFadeIn(sr);
     }
 
-    const bool hpssNowActive = !activeParams_.bypass && isHpssActive(activeParams_);
+    const bool hpssNowActive = !activeParams_.bypass && (isHpssActive(activeParams_) || bodyNowActive);
     if (hpssNowActive != hpssWasActive_) {
         if (hpss_) hpss_->reset();
         hpssWasActive_ = hpssNowActive;
@@ -766,9 +771,9 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (ss_) ss_->reset();
         if (mb_) mb_->reset();
         if (warper_) warper_->reset();
-        if (future_) future_->reset();
-        if (gravity_) gravity_->reset();
+        if (timeFabric_) timeFabric_->reset();
         if (hpss_) hpss_->reset();
+        if (body_) body_->reset();
         spectrum_.reset();
         freqShifter_.reset();
         reverb_.reset();
@@ -799,9 +804,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         smoothedDriftDepth_ += (targetDriftDepth - smoothedDriftDepth_) * alpha;
         smoothedHpss_ += (p.hpssAmount - smoothedHpss_) * alpha;
         smoothedCurveDepth_ += (p.curveDepth - smoothedCurveDepth_) * alpha;
-        smoothedFutureAmt_ += (p.futureAmount - smoothedFutureAmt_) * alpha;
-        smoothedFutureBright_ += (p.futureBrightnessHz - smoothedFutureBright_) * alpha;
-        smoothedGravityAmt_ += (p.gravityAmount - smoothedGravityAmt_) * alpha;
+        smoothedTimeAmt_ += (p.timeFabricAmount - smoothedTimeAmt_) * alpha;
+        smoothedTimeBright_ += (p.timeFabricBrightnessHz - smoothedTimeBright_) * alpha;
+        smoothedBodyAmt_ += (p.bodyAmount - smoothedBodyAmt_) * alpha;
+        smoothedBodyRes_ += (p.bodyResonance - smoothedBodyRes_) * alpha;
 
         if (std::abs(p.pitchSemitones - smoothedPitch_) < 1e-4f) smoothedPitch_ = p.pitchSemitones;
         if (std::abs(p.tempoRatio - smoothedTempo_) < 1e-4f) smoothedTempo_ = p.tempoRatio;
@@ -810,9 +816,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         if (std::abs(targetDriftDepth - smoothedDriftDepth_) < 1e-4f) smoothedDriftDepth_ = targetDriftDepth;
         if (std::abs(p.hpssAmount - smoothedHpss_) < 1e-4f) smoothedHpss_ = p.hpssAmount;
         if (std::abs(p.curveDepth - smoothedCurveDepth_) < 1e-4f) smoothedCurveDepth_ = p.curveDepth;
-        if (std::abs(p.futureAmount - smoothedFutureAmt_) < 1e-4f) smoothedFutureAmt_ = p.futureAmount;
-        if (std::abs(p.futureBrightnessHz - smoothedFutureBright_) < 0.25f) smoothedFutureBright_ = p.futureBrightnessHz;
-        if (std::abs(p.gravityAmount - smoothedGravityAmt_) < 1e-4f) smoothedGravityAmt_ = p.gravityAmount;
+        if (std::abs(p.timeFabricAmount - smoothedTimeAmt_) < 1e-4f) smoothedTimeAmt_ = p.timeFabricAmount;
+        if (std::abs(p.timeFabricBrightnessHz - smoothedTimeBright_) < 0.25f) smoothedTimeBright_ = p.timeFabricBrightnessHz;
+        if (std::abs(p.bodyAmount - smoothedBodyAmt_) < 1e-4f) smoothedBodyAmt_ = p.bodyAmount;
+        if (std::abs(p.bodyResonance - smoothedBodyRes_) < 1e-4f) smoothedBodyRes_ = p.bodyResonance;
 
         const float driftSt = drift_.advance(dtSec, smoothedDriftDepth_, p.driftSpeed);
         const float effPitch = std::clamp(smoothedPitch_ + driftSt, -26.0f, 26.0f);
@@ -857,7 +864,7 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             triggerFadeIn(sr);
         }
 
-        const float horizonSec = std::clamp(p.futureHorizonMs, 50.0f, 1500.0f) * 0.001f;
+        const float horizonSec = std::clamp(p.timeFabricHorizonMs, 50.0f, 1500.0f) * 0.001f;
         if (mainEngineNeutral) {
             const double startPos = pos;
             for (int32_t i = 0; i < block; ++i) {
@@ -873,10 +880,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                     playing_.store(false);
                 }
             }
-            if (futureNowActive && future_) {
-                future_->processChunk(src, startPos, 1.0, 0.0, loop, loopS, loopE,
-                                      outL_.data(), outR_.data(), block,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, 1.0f, smoothedFutureBright_);
+            if (timeNowActive && timeFabric_) {
+                timeFabric_->processChunk(src, &trackMap_, startPos, 1.0, 0.0, loop, loopS, loopE,
+                                          outL_.data(), outR_.data(), block,
+                                          p.timeFabricMode, smoothedTimeAmt_, horizonSec, 1.0f, smoothedTimeBright_);
             }
         } else if (p.engine == static_cast<int>(EngineType::TAPE_SINC)) {
             const double startPos = pos;
@@ -901,10 +908,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                 pos += rate;
                 rate += rStep;
             }
-            if (futureNowActive && future_) {
-                future_->processChunk(src, startPos, r0, rStep, loop, loopS, loopE,
-                                      outL_.data(), outR_.data(), block,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
+            if (timeNowActive && timeFabric_) {
+                timeFabric_->processChunk(src, &trackMap_, startPos, r0, rStep, loop, loopS, loopE,
+                                          outL_.data(), outR_.data(), block,
+                                          p.timeFabricMode, smoothedTimeAmt_, horizonSec, smoothedTempo_, smoothedTimeBright_);
             }
         } else if (p.engine == static_cast<int>(EngineType::SIGNALSMITH) && ss_) {
             if (std::abs(effPitch - lastAppliedPitch_) > 1e-4f ||
@@ -936,10 +943,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                     playing_.store(false);
                 }
             }
-            if (futureNowActive && future_ && inFrames > 0) {
-                future_->processChunk(src, ssStartPos, 1.0, 0.0, loop, loopS, loopE,
-                                      inL_.data(), inR_.data(), inFrames,
-                                      p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
+            if (timeNowActive && timeFabric_ && inFrames > 0) {
+                timeFabric_->processChunk(src, &trackMap_, ssStartPos, 1.0, 0.0, loop, loopS, loopE,
+                                          inL_.data(), inR_.data(), inFrames,
+                                          p.timeFabricMode, smoothedTimeAmt_, horizonSec, smoothedTempo_, smoothedTimeBright_);
             }
             float* inPtrs[2] = { inL_.data(), inR_.data() };
             float* outPtrs[2] = { outL_.data(), outR_.data() };
@@ -978,10 +985,10 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
                         playing_.store(false);
                     }
                 }
-                if (futureNowActive && future_) {
-                    future_->processChunk(src, rbStartPos, 1.0, 0.0, loop, loopS, loopE,
-                                          inL_.data(), inR_.data(), kFeed,
-                                          p.futureMode, smoothedFutureAmt_, horizonSec, smoothedTempo_, smoothedFutureBright_);
+                if (timeNowActive && timeFabric_) {
+                    timeFabric_->processChunk(src, &trackMap_, rbStartPos, 1.0, 0.0, loop, loopS, loopE,
+                                              inL_.data(), inR_.data(), kFeed,
+                                              p.timeFabricMode, smoothedTimeAmt_, horizonSec, smoothedTempo_, smoothedTimeBright_);
                 }
                 const float* inPtrs[2] = { inL_.data(), inR_.data() };
                 rb_->process(inPtrs, kFeed, false);
@@ -1014,14 +1021,24 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
             warper_->processBlock(outL_.data(), outR_.data(), block, false, smoothedCurveDepth_);
         }
 
-        // Optional Harmonic Spectral Gravity (crystallization toward 1..3 overtone series)
-        if (gravityNowActive && gravity_) {
-            gravity_->processBlock(outL_.data(), outR_.data(), block, smoothedGravityAmt_, p.gravityRoots);
+        // Optional HPSS percussive / beat balance (+ percussive tap for Body Inversion)
+        const bool needPerc = bodyNowActive && body_ != nullptr;
+        if (hpssNowActive && hpss_) {
+            hpss_->processBlock(
+                outL_.data(), outR_.data(), block, smoothedHpss_,
+                needPerc ? percL_.data() : nullptr,
+                needPerc ? percR_.data() : nullptr
+            );
         }
 
-        // Optional HPSS percussive / beat balance
-        if (hpssNowActive && hpss_) {
-            hpss_->processBlock(outL_.data(), outR_.data(), block, smoothedHpss_);
+        // Optional Body Inversion (HPSS percussion excites modal resonator of another section)
+        if (needPerc) {
+            const int64_t lat = hpss_ ? static_cast<int64_t>(hpss_->totalLatency()) : 0;
+            const int64_t alignedPos = std::max<int64_t>(0, static_cast<int64_t>(pos) - lat);
+            body_->processBlock(
+                outL_.data(), outR_.data(), percL_.data(), percR_.data(), block,
+                &trackMap_, alignedPos, p.bodyMode, smoothedBodyAmt_, smoothedBodyRes_
+            );
         }
 
         const float ceilLin = dbToLinear(p.limiterCeilingDb);
@@ -1100,9 +1117,9 @@ bool AudioEngine::exportOffline(
     const bool driftActive = (p.pitchModMode == static_cast<int>(PitchModMode::RANDOM)) && (p.driftDepth > 0.001f);
     const bool mbActive = isMultibandActive(p);
     const bool curveActive = isCurveModeActive(p, curve, topo);
-    const bool futureActive = isFutureActive(p);
-    const bool gravityActive = isGravityActive(p);
-    const bool hpssActive = isHpssActive(p);
+    const bool timeActive = isTimeFabricActive(p);
+    const bool bodyActive = isBodyActive(p);
+    const bool hpssActive = isHpssActive(p) || bodyActive;
 
     OrganicPitchDrift offDrift;
     offDrift.reset();
@@ -1265,20 +1282,32 @@ bool AudioEngine::exportOffline(
 
     if (exportCancel_.load()) { outError = "Отменено"; return false; }
 
-    // Apply post-FX (future reader, pitch mod, gravity, HPSS, freq shift, reverb, gain)
+    // Apply post-FX (time fabric, pitch mod, HPSS, body inversion, freq shift, reverb, gain)
     if (!p.bypass) {
-        if (futureActive && !rendered.empty()) {
-            FutureReader fut;
-            fut.prepare(sr);
-            const float horizonSec = std::clamp(p.futureHorizonMs, 50.0f, 1500.0f) * 0.001f;
+        TrackMap offMap;
+        if ((timeActive || bodyActive) && !rendered.empty()) {
+            offMap.analyze(rendered);
+        }
+
+        if (timeActive && !rendered.empty()) {
+            TimeFabric tf;
+            tf.prepare(sr);
+            const float horizonSec = std::clamp(p.timeFabricHorizonMs, 50.0f, 1500.0f) * 0.001f;
+            const bool readsPast = (p.timeFabricMode == static_cast<int>(TimeFabricMode::MEMORY) ||
+                                    p.timeFabricMode == static_cast<int>(TimeFabricMode::WEAVE));
+            AudioBufferStereo cleanCopy;
+            if (readsPast) {
+                cleanCopy = rendered;
+            }
+            const AudioBufferStereo& tfSrc = readsPast ? cleanCopy : rendered;
             const int64_t n = rendered.frames();
             for (int64_t i = 0; i < n; i += kSubBlock) {
                 if (exportCancel_.load()) { outError = "Отменено"; return false; }
                 const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
-                fut.processChunk(
-                    rendered, static_cast<double>(i), 1.0, 0.0, false, 0, n,
+                tf.processChunk(
+                    tfSrc, &offMap, static_cast<double>(i), 1.0, 0.0, false, 0, n,
                     rendered.left.data() + i, rendered.right.data() + i, count,
-                    p.futureMode, p.futureAmount, horizonSec, 1.0f, p.futureBrightnessHz
+                    p.timeFabricMode, p.timeFabricAmount, horizonSec, 1.0f, p.timeFabricBrightnessHz
                 );
             }
         }
@@ -1331,29 +1360,14 @@ bool AudioEngine::exportOffline(
             }
         }
 
-        if (gravityActive && !rendered.empty()) {
-            SpectralGravity grav;
-            grav.prepare(sr);
-            const size_t lat = static_cast<size_t>(std::max(0, grav.totalLatency()));
-            if (lat > 0) {
-                rendered.left.insert(rendered.left.end(), lat, 0.0f);
-                rendered.right.insert(rendered.right.end(), lat, 0.0f);
-            }
-            const int64_t n = rendered.frames();
-            for (int64_t i = 0; i < n; i += kSubBlock) {
-                if (exportCancel_.load()) { outError = "Отменено"; return false; }
-                const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
-                grav.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.gravityAmount, p.gravityRoots);
-            }
-            if (lat > 0 && rendered.left.size() > lat) {
-                rendered.left.erase(rendered.left.begin(), rendered.left.begin() + static_cast<ptrdiff_t>(lat));
-                rendered.right.erase(rendered.right.begin(), rendered.right.begin() + static_cast<ptrdiff_t>(lat));
-            }
-        }
-
         if (hpssActive && !rendered.empty()) {
             HpssSeparator hpss;
             hpss.prepare(sr);
+            BodyInverter body;
+            if (bodyActive) body.prepare(sr);
+            std::vector<float> tmpPercL(bodyActive ? static_cast<size_t>(kSubBlock) : 0, 0.0f);
+            std::vector<float> tmpPercR(bodyActive ? static_cast<size_t>(kSubBlock) : 0, 0.0f);
+
             const size_t lat = static_cast<size_t>(std::max(0, hpss.totalLatency()));
             if (lat > 0) {
                 rendered.left.insert(rendered.left.end(), lat, 0.0f);
@@ -1363,7 +1377,19 @@ bool AudioEngine::exportOffline(
             for (int64_t i = 0; i < n; i += kSubBlock) {
                 if (exportCancel_.load()) { outError = "Отменено"; return false; }
                 const int32_t count = static_cast<int32_t>(std::min<int64_t>(kSubBlock, n - i));
-                hpss.processBlock(rendered.left.data() + i, rendered.right.data() + i, count, p.hpssAmount);
+                hpss.processBlock(
+                    rendered.left.data() + i, rendered.right.data() + i, count, p.hpssAmount,
+                    bodyActive ? tmpPercL.data() : nullptr,
+                    bodyActive ? tmpPercR.data() : nullptr
+                );
+                if (bodyActive) {
+                    const int64_t alignedPos = std::max<int64_t>(0, i - static_cast<int64_t>(lat));
+                    body.processBlock(
+                        rendered.left.data() + i, rendered.right.data() + i,
+                        tmpPercL.data(), tmpPercR.data(), count,
+                        &offMap, alignedPos, p.bodyMode, p.bodyAmount, p.bodyResonance
+                    );
+                }
                 exportProgress_.store(0.68f + 0.05f * (static_cast<float>(i + count) / std::max<int64_t>(1, n)));
             }
             if (lat > 0 && rendered.left.size() > lat) {
